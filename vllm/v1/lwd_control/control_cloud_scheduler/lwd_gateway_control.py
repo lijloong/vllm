@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from vllm.logger import init_logger
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
     LwdCloudControlBridge,
+    _lwd_log_http_parse,
     _LwdUsageRegistration,
     _negotiate_lwd_protocol_headers,
     _required_decimal_header,
@@ -221,6 +222,7 @@ def create_lwd_gateway_control_app(
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Any:
+        parse_started = time.monotonic()
         try:
             (
                 manifest,
@@ -235,6 +237,7 @@ def create_lwd_gateway_control_app(
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": str(exc)}, status_code=503)
 
+        _lwd_log_http_parse(request, "gateway", manifest, dp_idx, parse_started)
         reply_key = (
             f"{manifest.request_id}#probe:{registration.prefix_nonce}:"
             f"{cloud_id}:{dp_idx}"

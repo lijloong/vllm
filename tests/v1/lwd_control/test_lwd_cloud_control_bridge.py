@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import queue
 import time
 from collections.abc import AsyncIterator, Callable
@@ -300,10 +301,14 @@ async def test_probe_cancellation_does_not_remove_activation(
     bridge.release("cancel")
 
 
-def test_processor_always_peeks_and_echoes_dp_reply_key() -> None:
+def test_processor_always_peeks_and_echoes_dp_reply_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
     pending_queue: queue.Queue[Any] = queue.Queue()
     event_queue: queue.Queue[Any] = queue.Queue()
     manifest = _manifest("r")
+    now = time.monotonic()
     pending_queue.put(
         {
             "type": "probe",
@@ -311,6 +316,8 @@ def test_processor_always_peeks_and_echoes_dp_reply_key() -> None:
             "reserve": True,
             "reply_key": "r#nonce:7:0:1",
             "engine_index": 1,
+            "t_cmd": now - 0.02,
+            "t_wake": now - 0.01,
         }
     )
     coordinator = Mock()
@@ -324,6 +331,13 @@ def test_processor_always_peeks_and_echoes_dp_reply_key() -> None:
     assert event["request_id"] == "r#nonce:7:0:1"
     assert event["engine_index"] == 1
     assert event["result"] is coordinator.peek.return_value
+    assert event["t_event"] > 0
+    assert any(
+        "ipc_wait_ms=" in record.message
+        and "engine_wait_ms=" in record.message
+        and "probe_ms=" in record.message
+        for record in caplog.records
+    )
 
 
 def test_processor_skips_expired_probe_without_peek() -> None:
@@ -444,7 +458,9 @@ def _http_request(request_id: str = "r") -> tuple[dict[str, str], dict[str, Any]
 @pytest.mark.asyncio
 async def test_probe_http_returns_control_json_and_forces_dp_identity(
     bridge_factory: BridgeFactory,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO)
     bridge, command_queues, event_queue = bridge_factory(2)
     app = create_lwd_cloud_control_app(bridge, cloud_id=0, dp_idx=1)
     transport = httpx.ASGITransport(app=app)
@@ -478,6 +494,12 @@ async def test_probe_http_returns_control_json_and_forces_dp_identity(
     assert response.json()["cloud_id"] == 0
     assert response.json()["engine_index"] == 1
     assert bridge.registration("e2-r") is None
+    assert any(
+        "http_parse route=probe" in record.message
+        and "payload_bytes=" in record.message
+        and "hash_count=1" in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.asyncio

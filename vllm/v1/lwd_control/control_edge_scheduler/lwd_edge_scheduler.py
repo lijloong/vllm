@@ -23,6 +23,7 @@ single-cloud behaviour.
 from __future__ import annotations
 
 import copy
+import time
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING
@@ -882,6 +883,17 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             sum(i.num_tokens for i in items),
         )
         self.lwd_send_to_cloud(dp_idx, LwdRangeNotify(seqno=seqno, items=items))
+        now = time.monotonic()
+        for request_id in req_ids:
+            request = self.requests.get(request_id)
+            ready_at = getattr(request, "lwd_ready_received_at", None)
+            if ready_at is not None:
+                lwd_logger.info(
+                    "[LWD][perf][edge] first_range req=%s ready_to_first_range_ms=%.1f",
+                    request_id,
+                    (now - ready_at) * 1000,
+                )
+                del request.lwd_ready_received_at
         account.register_batch(seqno, set(req_ids))
         # On successful send, assemble the EMBED batch and attach it to SO:
         # seqno is the pairing key of the data-plane tensor sent to the

@@ -298,6 +298,11 @@ class LwdCloudControlBridge:
                 event = self._event_queue.get(timeout=0.1)
             except queue.Empty:
                 continue
+            dispatched_at = time.monotonic()
+            t_event = event.get("t_event")
+            if t_event is not None:
+                event["event_queue_ms"] = (dispatched_at - t_event) * 1000.0
+            event["t_dispatch"] = dispatched_at
             kind = event.get("type")
             request_id = event.get("request_id")
             with self._lock:
@@ -331,6 +336,16 @@ class LwdCloudControlBridge:
         kind = event.get("type")
         request_id = event.get("request_id")
         if kind == "probe":
+            t_dispatch = event.get("t_dispatch")
+            logger.info(
+                "[LWD][perf][cloud] probe_reply req=%s event_queue_ms=%.1f "
+                "loop_deliver_ms=%.1f",
+                request_id,
+                event.get("event_queue_ms", -1.0),
+                (time.monotonic() - t_dispatch) * 1000.0
+                if t_dispatch is not None
+                else -1.0,
+            )
             with self._lock:
                 registered = self._probe_futures.get(request_id)
                 if registered is None or registered[0] != event.get("engine_index"):
@@ -403,7 +418,14 @@ class LwdCloudControlProcessor:
             engine_index = command["engine_index"]
             t_take = time.monotonic()
             t_cmd = command.get("t_cmd")
+            t_wake = command.get("t_wake")
             cmd_wait_ms = (t_take - t_cmd) * 1000.0 if t_cmd is not None else -1.0
+            ipc_wait_ms = (
+                (t_wake - t_cmd) * 1000.0
+                if t_cmd is not None and t_wake is not None
+                else -1.0
+            )
+            engine_wait_ms = (t_take - t_wake) * 1000.0 if t_wake is not None else -1.0
             deadline = command.get("deadline")
             if deadline is not None and t_take >= deadline:
                 event = {
@@ -416,12 +438,16 @@ class LwdCloudControlProcessor:
             else:
                 try:
                     result = coordinator.peek(manifest)
+                    probe_ms = (time.monotonic() - t_take) * 1000.0
                     logger.info(
                         "[LWD][perf][cloud] probe_consumed req=%s "
-                        "cmd_wait_ms=%.1f probe_ms=%.1f",
+                        "cmd_wait_ms=%.1f ipc_wait_ms=%.1f engine_wait_ms=%.1f "
+                        "probe_ms=%.1f",
                         manifest.request_id,
                         cmd_wait_ms,
-                        (time.monotonic() - t_take) * 1000.0,
+                        ipc_wait_ms,
+                        engine_wait_ms,
+                        probe_ms,
                     )
                     event = {
                         "type": "probe",
@@ -439,6 +465,7 @@ class LwdCloudControlProcessor:
                         "ok": False,
                         "error": str(exc),
                     }
+            event["t_event"] = time.monotonic()
             self._event_queue.put(event)
         return consumed
 
@@ -480,6 +507,26 @@ def _required_decimal_header(headers: Mapping[str, str], name: str) -> int:
     if not (value.isascii() and value.isdecimal()):
         raise ValueError(f"{name} must be a non-negative ASCII decimal integer")
     return int(value)
+
+
+def _lwd_log_http_parse(
+    request: Request,
+    route: str,
+    manifest: LwdPrefixManifest,
+    dp_idx: int,
+    started: float,
+) -> None:
+    raw_size = request.headers.get("content-length")
+    logger.info(
+        "[LWD][perf][cloud] http_parse route=%s req=%s dp=%d "
+        "parse_ms=%.1f payload_bytes=%d hash_count=%d",
+        route,
+        manifest.request_id,
+        dp_idx,
+        (time.monotonic() - started) * 1000,
+        int(raw_size) if raw_size and raw_size.isdecimal() else -1,
+        manifest.full_block_count,
+    )
 
 
 def create_lwd_cloud_control_app(
@@ -542,10 +589,12 @@ def create_lwd_cloud_control_app(
 
     @app.post("/v1/lwd/probe")
     async def probe(request: Request) -> Any:
+        parse_started = time.monotonic()
         try:
             manifest, _, display_id, mm_abi, nonce = await parse_request(request)
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
+        _lwd_log_http_parse(request, "probe", manifest, dp_idx, parse_started)
         reply_key = f"{manifest.request_id}#probe:{nonce}:{cloud_id}:{dp_idx}"
         try:
             result = await bridge.probe(
@@ -578,6 +627,7 @@ def create_lwd_cloud_control_app(
 
     @app.post("/v1/lwd/activate")
     async def activate(request: Request) -> Any:
+        parse_started = time.monotonic()
         try:
             manifest, body, display_id, mm_abi, nonce = await parse_request(request)
             registration = bridge.activate(manifest.request_id, dp_idx, nonce)
@@ -585,6 +635,7 @@ def create_lwd_cloud_control_app(
             return JSONResponse({"error": f"bad request: {exc}"}, status_code=400)
         except Exception as exc:  # noqa: BLE001
             return JSONResponse({"error": str(exc)}, status_code=503)
+        _lwd_log_http_parse(request, "activate", manifest, dp_idx, parse_started)
         model = body.get("model", "edge-cloud-prefix")
 
         async def events_inner() -> AsyncIterator[str]:

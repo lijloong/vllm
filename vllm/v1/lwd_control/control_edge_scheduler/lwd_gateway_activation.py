@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import queue
+import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from typing import Any, cast
 
@@ -22,6 +23,7 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_client import (
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
+    LwdProbeStageMetrics,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import LWD_SAMPLING_DEFAULTS
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import compute_processor_fingerprint
@@ -40,6 +42,11 @@ class _LwdInflightGateway:
     connection_id: LwdConnectionId | None = None
     drain_task: Any = None
     prefix_nonce: int = 0
+    submitted_at: float = field(default_factory=time.monotonic)
+    completed_at: float = 0.0
+    media_identity_ms: float = 0.0
+    runtime_init_ms: float = 0.0
+    metrics: LwdProbeStageMetrics = field(default_factory=LwdProbeStageMetrics)
 
 
 class LwdGatewayActivationManager:
@@ -225,6 +232,7 @@ class LwdGatewayActivationManager:
         return self._vllm_config.cache_config.block_size
 
     def submit(self, request: Any) -> LwdProbeSubmission:
+        submitted_at = time.monotonic()
         if request.request_id in self._inflight:
             self.abort(request.request_id)
         if not self.enabled:
@@ -232,14 +240,26 @@ class LwdGatewayActivationManager:
         edge_id = self._edge_id(request)
         url = self._vllm_config.lwd_config.topology.gateway.url
         assert url is not None
+        runtime_init_started = time.monotonic()
         if self._runtime is None:
             self._runtime = LwdProbeRuntime()
+        runtime_init_ms = (time.monotonic() - runtime_init_started) * 1000
         runtime = self._runtime
         coordination = self._vllm_config.lwd_config.coordination
         self._generation += 1
         generation = self._generation
+        media_started = time.monotonic()
         media_items = LwdEdgeProbeManager._media_items(request)
-        inflight = _LwdInflightGateway(request, generation, edge_id, media_items)
+        media_identity_ms = (time.monotonic() - media_started) * 1000
+        inflight = _LwdInflightGateway(
+            request,
+            generation,
+            edge_id,
+            media_items,
+            submitted_at=submitted_at,
+            media_identity_ms=media_identity_ms,
+            runtime_init_ms=runtime_init_ms,
+        )
         self._inflight[request.request_id] = inflight
         placement_only = not self._uses_prefix_hit(request)
         max_tokens = getattr(request.sampling_params, "max_tokens", None)
@@ -247,14 +267,20 @@ class LwdGatewayActivationManager:
             max_tokens = cast(int, LWD_SAMPLING_DEFAULTS["max_tokens"])
 
         async def job() -> tuple[Any, ...]:
+            metrics = inflight.metrics
+            metrics.runtime_queue_ms = (time.monotonic() - submitted_at) * 1000
+            session_started = time.monotonic()
             session = await runtime.ensure_session()
+            metrics.session_init_ms = (time.monotonic() - session_started) * 1000
             block_size = self._block_size()
             client = self._client(url, block_size)
+            manifest_started = time.monotonic()
             manifest = client.build_manifest(
                 request.request_id,
                 list(request.prompt_token_ids),
                 media_items=media_items,
             )
+            metrics.manifest_build_ms = (time.monotonic() - manifest_started) * 1000
             activation = await client.activate_gateway(
                 session,
                 request.request_id,
@@ -264,6 +290,7 @@ class LwdGatewayActivationManager:
                 media_items=media_items,
                 model=self._model_name(),
                 max_tokens=max_tokens,
+                metrics=metrics,
             )
             if self._inflight.get(request.request_id) is inflight:
                 inflight.drain_task = activation.drain_task
@@ -287,6 +314,7 @@ class LwdGatewayActivationManager:
         inflight.future = future
 
         def done(future: Any) -> None:
+            inflight.completed_at = time.monotonic()
             try:
                 outcome = future.result()
             except BaseException as exc:
@@ -307,6 +335,13 @@ class LwdGatewayActivationManager:
     def mark_admitted(self, request_id: str, nonce: int) -> None:
         inflight = self._inflight.get(request_id)
         if inflight is not None and inflight.prefix_nonce == nonce:
+            logger.info(
+                "[LWD][perf][edge][gateway] admitted req=%s nonce=%d "
+                "negotiation_ms=%.1f",
+                request_id,
+                nonce,
+                (time.monotonic() - inflight.submitted_at) * 1000,
+            )
             self._inflight.pop(request_id, None)
 
     def abort(self, request_id: str) -> None:
@@ -326,6 +361,28 @@ class LwdGatewayActivationManager:
             inflight = self._inflight.get(request_id)
             if inflight is None or inflight.generation != generation:
                 continue
+            now = time.monotonic()
+            metrics = inflight.metrics
+            logger.info(
+                "[LWD][perf][edge][gateway] activate req=%s generation=%d "
+                "total_ms=%.1f dispatch_ms=%.1f media_identity_ms=%.1f "
+                "runtime_init_ms=%.1f session_init_ms=%.1f queue_ms=%.1f "
+                "manifest_ms=%.1f request_build_ms=%.1f "
+                "response_headers_ms=%.1f startup_read_ms=%.1f ok=%s",
+                request_id,
+                generation,
+                (now - inflight.submitted_at) * 1000,
+                (now - inflight.completed_at) * 1000,
+                inflight.media_identity_ms,
+                inflight.runtime_init_ms,
+                metrics.session_init_ms,
+                metrics.runtime_queue_ms,
+                metrics.manifest_build_ms,
+                metrics.control_request_build_ms,
+                metrics.response_headers_ms,
+                metrics.startup_read_ms,
+                not isinstance(outcome, str),
+            )
             if isinstance(outcome, str):
                 completions.append(
                     LwdProbeCompletion(

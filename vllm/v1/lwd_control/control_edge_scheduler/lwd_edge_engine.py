@@ -568,9 +568,30 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 dp_idx,
             )
             return
+        send_metrics: dict[str, int] | None = (
+            {} if isinstance(message, LwdRequestNotify) else None
+        )
+        send_started = time.monotonic()
+        retries = 0
         try:
             for attempt in range(_LWD_SEND_RETRY_STEPS):
-                if self._lwd_send(cloud, message):
+                retries = attempt
+                sent = (
+                    self._lwd_send(cloud, message, metrics=send_metrics)
+                    if send_metrics is not None
+                    else self._lwd_send(cloud, message)
+                )
+                if sent:
+                    if send_metrics is not None:
+                        lwd_logger.info(
+                            "[LWD][perf][edge] request_notify_send req=%s target=%s "
+                            "send_ms=%.1f retries=%d payload_bytes=%d",
+                            message.request_id,
+                            dp_idx,
+                            (time.monotonic() - send_started) * 1000,
+                            retries,
+                            send_metrics["payload_bytes"],
+                        )
                     return
                 time.sleep(_LWD_SEND_RETRY_INTERVAL_S * (attempt + 1))
         except LwdPeerNotRegisteredError:
@@ -688,6 +709,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             client = self._lwd_coord_clients.get(dp_idx)
             if client is not None:
                 client.send_first_req()
+            request.lwd_request_notify_sent_at = time.monotonic()
             self._lwd_notify_request(dp_idx, request)
             self._lwd_probe_manager.mark_admitted(
                 request.request_id, getattr(request, "lwd_prefix_nonce", 0)
@@ -965,6 +987,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
     def _lwd_notify_request(self, dp_idx: LwdConnectionId, request: Request) -> None:
         """Announce the request to one cloud DP rank, packing the sampling
         fields from the shared table."""
+        notify_started = time.monotonic()
         sampling_params = request.sampling_params
         assert sampling_params is not None, "admission rejects pooling requests"
         values: dict[str, Any] = {
@@ -985,38 +1008,40 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             )
         )
         metadata = self.scheduler.lwd_model_family.request_metadata(request)
-        self._lwd_send_to_cloud(
-            dp_idx,
-            LwdRequestNotify(
-                request_id=request.request_id,
-                num_prompt_tokens=request.num_prompt_tokens,
-                block_hashes=list(
-                    self._lwd_probe_chains.get(request.request_id, request.block_hashes)
-                ),
-                eos_token_id=sampling_params.eos_token_id,
-                prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
-                skip_reading_prefix_cache=(
-                    request.skip_reading_prefix_cache
-                    or (
-                        self.lwd_config.coordination is not None
-                        and self.lwd_config.coordination.placement_only
-                    )
-                ),
-                prefix_hit_tokens=request.num_computed_tokens,
-                mrope_positions=self.scheduler.lwd_mrope_positions(request.request_id),
-                image_placeholder_spans=metadata.image_placeholder_spans,
-                structured_outputs=(
-                    ""
-                    if sampling_params.structured_outputs is None
-                    else lwd_encode_structured_outputs(
-                        sampling_params.structured_outputs
-                    )
-                ),
-                reasoning_ended=reasoning_ended,
-                reasoning_parser_kwargs=reasoning_parser_kwargs,
-                **values,
+        notify = LwdRequestNotify(
+            request_id=request.request_id,
+            num_prompt_tokens=request.num_prompt_tokens,
+            block_hashes=list(
+                self._lwd_probe_chains.get(request.request_id, request.block_hashes)
             ),
+            eos_token_id=sampling_params.eos_token_id,
+            prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
+            skip_reading_prefix_cache=(
+                request.skip_reading_prefix_cache
+                or (
+                    self.lwd_config.coordination is not None
+                    and self.lwd_config.coordination.placement_only
+                )
+            ),
+            prefix_hit_tokens=request.num_computed_tokens,
+            mrope_positions=self.scheduler.lwd_mrope_positions(request.request_id),
+            image_placeholder_spans=metadata.image_placeholder_spans,
+            structured_outputs=(
+                ""
+                if sampling_params.structured_outputs is None
+                else lwd_encode_structured_outputs(sampling_params.structured_outputs)
+            ),
+            reasoning_ended=reasoning_ended,
+            reasoning_parser_kwargs=reasoning_parser_kwargs,
+            **values,
         )
+        request.lwd_request_notify_build_ms = (time.monotonic() - notify_started) * 1000
+        lwd_logger.info(
+            "[LWD][perf][edge] request_notify_build req=%s build_ms=%.1f",
+            request.request_id,
+            request.lwd_request_notify_build_ms,
+        )
+        self._lwd_send_to_cloud(dp_idx, notify)
 
     def _lwd_finish_request(self, request: Request) -> None:
         self._lwd_probe_chains.pop(request.request_id, None)

@@ -416,6 +416,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             if request is not None
             else hit_tokens
         )
+        send_started = time.monotonic()
         self._lwd_send_until_queued(
             peer,
             LwdPrefixReadyNotify(
@@ -423,12 +424,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             ),
         )
         lwd_logger.info(
-            "[LWD][prefix] READY req=%s hit=%d replay_start=%d nonce=%d error=%r",
+            "[LWD][prefix] READY req=%s hit=%d replay_start=%d nonce=%d error=%r "
+            "ready_send_ms=%.1f",
             request_id,
             hit_tokens,
             replay_start,
             nonce,
             error,
+            (time.monotonic() - send_started) * 1000,
         )
 
     def _lwd_send_refill(
@@ -475,6 +478,12 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def add_request(self, request: Request, request_wave: int = 0) -> None:
         nonce = getattr(request, "lwd_prefix_nonce", 0)
         request_id = request.request_id
+        notify_handled_at = getattr(request, "lwd_notify_handled_at", None)
+        add_queue_wait_ms = (
+            (time.monotonic() - notify_handled_at) * 1000
+            if notify_handled_at is not None
+            else -1.0
+        )
         if self._lwd_ledger.consume_stale_add(request_id, nonce):
             # The edge aborted this generation after its RequestNotify but
             # before this queued ADD was consumed: never resurrect it.
@@ -490,8 +499,17 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             # route; a missing route with no abort tombstone is a wiring bug.
             raise RuntimeError(f"[LWD] ADD without a request route: {request_id}")
         if not self._lwd_prefix_enabled:
+            add_started = time.monotonic()
             super().add_request(request, request_wave)
+            native_add_ms = (time.monotonic() - add_started) * 1000
             self._lwd_publish_usage_start(request)
+            lwd_logger.info(
+                "[LWD][perf][cloud] admitted req=%s add_queue_wait_ms=%.1f "
+                "reserve_ms=0.0 native_add_ms=%.1f",
+                request_id,
+                add_queue_wait_ms,
+                native_add_ms,
+            )
             return
         if not nonce:
             lwd_logger.error(
@@ -519,14 +537,22 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 error="prefix hash chain does not match cloud hash block size",
             )
             return
+        reserve_started = time.monotonic()
         try:
             hit_tokens = reservations.reserve(request)
+            reserve_ms = (time.monotonic() - reserve_started) * 1000
         except Exception as exc:
-            lwd_logger.exception("[LWD][prefix] reserve failed req=%s", request_id)
+            lwd_logger.exception(
+                "[LWD][prefix] reserve failed req=%s reserve_ms=%.1f",
+                request_id,
+                (time.monotonic() - reserve_started) * 1000,
+            )
             self._lwd_send_prefix_ready(request_id, 0, nonce, error=str(exc))
             return
+        add_started = time.monotonic()
         try:
             super().add_request(request, request_wave)
+            native_add_ms = (time.monotonic() - add_started) * 1000
         except Exception:
             reservations.release(request_id)
             self._lwd_send_prefix_ready(
@@ -535,6 +561,14 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             raise
         self._lwd_publish_usage_start(request)
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
+        lwd_logger.info(
+            "[LWD][perf][cloud] admitted req=%s add_queue_wait_ms=%.1f "
+            "reserve_ms=%.1f native_add_ms=%.1f",
+            request_id,
+            add_queue_wait_ms,
+            reserve_ms,
+            native_add_ms,
+        )
         self._lwd_send_prefix_ready(request_id, hit_tokens, nonce)
 
     def _lwd_register_recv_hint(self) -> None:
@@ -873,14 +907,27 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_ledger.prompt_lens[request_id] = notify.num_prompt_tokens
         if notify.prefix_nonce:
             self._lwd_ledger.request_nonces[request_id] = notify.prefix_nonce
+        build_started = time.monotonic()
         request = self._lwd_build_request(notify)
+        request.lwd_request_build_ms = (time.monotonic() - build_started) * 1000
+        request.lwd_grammar_init_ms = 0.0
         if request.use_structured_output:
             # This path constructs Request directly and therefore bypasses
             # EngineCore.preprocess_add_request, the native grammar-init hook;
             # without this explicit init the request would sit in
             # WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR forever with no error.
+            grammar_started = time.monotonic()
             self.structured_output_manager.grammar_init(request)
+            request.lwd_grammar_init_ms = (time.monotonic() - grammar_started) * 1000
+        request.lwd_notify_handled_at = time.monotonic()
         self.input_queue.put_nowait((EngineCoreRequestType.ADD, (request, 0)))
+        lwd_logger.info(
+            "[LWD][perf][cloud] request_prepare req=%s request_build_ms=%.1f "
+            "grammar_init_ms=%.1f",
+            request_id,
+            request.lwd_request_build_ms,
+            request.lwd_grammar_init_ms,
+        )
         lwd_logger.info(
             "[LWD][cloud] request added req=%s tokens=%d nonce=%d",
             request_id,
@@ -1027,6 +1074,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 command = command_queue.get()
             except (EOFError, OSError):
                 return
+            command["t_wake"] = time.monotonic()
             self._lwd_coord_pending.put(command)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 

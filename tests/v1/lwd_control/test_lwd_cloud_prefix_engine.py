@@ -58,6 +58,11 @@ def test_add_request_reserves_before_native_add_then_replies(
     monkeypatch.setattr(
         LwdBaseEngineCore, "add_request", lambda _self, req, wave=0: added.append(req)
     )
+    logger = Mock()
+    monkeypatch.setattr(
+        "vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine.lwd_logger",
+        logger,
+    )
 
     engine.add_request(request)
 
@@ -70,6 +75,12 @@ def test_add_request_reserves_before_native_add_then_replies(
         "engine_index": 0,
         "prefix_nonce": 7,
     }
+    assert any(
+        "add_queue_wait_ms=" in call.args[0]
+        and "reserve_ms=" in call.args[0]
+        and "native_add_ms=" in call.args[0]
+        for call in logger.info.call_args_list
+    )
 
 
 def test_add_request_without_prefix_cache_uses_native_path(

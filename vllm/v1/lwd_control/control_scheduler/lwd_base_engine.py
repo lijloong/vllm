@@ -303,10 +303,18 @@ class LwdBaseEngineCore(EngineCoreProc):
         )
         return plane
 
-    def _lwd_send(self, peer: LwdPeer, message: LwdMessage) -> bool:
+    def _lwd_send(
+        self,
+        peer: LwdPeer,
+        message: LwdMessage,
+        metrics: dict[str, int] | None = None,
+    ) -> bool:
         """Queue `message` for `peer`; False when the outbound queue is full."""
         assert self._lwd_sender is not None, "control plane not started"
-        return self._lwd_sender.send(peer, lwd_encode_message(message))
+        payload = lwd_encode_message(message)
+        if metrics is not None:
+            metrics["payload_bytes"] = len(payload)
+        return self._lwd_sender.send(peer, payload)
 
     def _lwd_fail(self, reason: str) -> None:
         """Any thread: fail the engine on the engine thread, where

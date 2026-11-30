@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from tools.lwd_probe_perf import summarize_lines
 from vllm.config.lwd.topology import LwdConnectionId
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
     LwdEdgeEngineCore,
@@ -143,8 +145,12 @@ def _drain(manager: LwdEdgeProbeManager, activated: bool = False):
     [(True, 2, 2), (False, 1, 1)],
 )
 def test_submit_fans_out_only_for_prefix_and_activates_winner(
-    prefix_enabled: bool, expected_probes: int, expected_concurrency: int
+    prefix_enabled: bool,
+    expected_probes: int,
+    expected_concurrency: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
+    caplog.set_level(logging.INFO)
     manager = LwdEdgeProbeManager(_config(prefix_enabled), lambda: None)
     calls: list[tuple[int, int]] = []
     activity = {"active": 0, "max_active": 0}
@@ -168,6 +174,21 @@ def test_submit_fans_out_only_for_prefix_and_activates_winner(
         assert activated.probe_nonce == completion.probe_nonce
         manager.mark_admitted("req", activated.probe_nonce)
         assert not manager._inflight
+        messages = [record.message for record in caplog.records]
+        assert any(
+            "probe_batch" in message
+            and "manifest_sum_ms=" in message
+            and "request_build_max_ms=" in message
+            and "response_headers_max_ms=" in message
+            for message in messages
+        )
+        assert any(
+            "activate" in message and "dispatch_ms=" in message for message in messages
+        )
+        assert any(
+            "admitted" in message and "negotiation_ms=" in message
+            for message in messages
+        )
     finally:
         manager.close()
 
@@ -400,7 +421,10 @@ def _gateway_config() -> SimpleNamespace:
     return config
 
 
-def test_gateway_binds_returned_dp_without_edge_preselection() -> None:
+def test_gateway_binds_returned_dp_without_edge_preselection(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
     manager = LwdGatewayActivationManager(_gateway_config(), lambda: None)
     calls: list[tuple[int, int]] = []
     activity = {"active": 0, "max_active": 0}
@@ -416,6 +440,12 @@ def test_gateway_binds_returned_dp_without_edge_preselection() -> None:
         assert completion.probe_nonce == 9
         assert calls == [(99, 99)]
         assert activity["max_tokens"] == 32
+        assert any(
+            "[LWD][perf][edge][gateway] activate" in record.message
+            and "response_headers_ms=" in record.message
+            and "startup_read_ms=" in record.message
+            for record in caplog.records
+        )
 
         drain_task = manager._inflight["req"].drain_task
         manager.abort("req")
@@ -557,3 +587,24 @@ def test_gateway_silent_verdict_cached_until_recovered() -> None:
     manager.set_silent_clouds(frozenset({0, 1}))
     assert manager.silent_clouds == frozenset({0, 1})
     manager.close()
+
+
+def test_probe_perf_log_summary_aggregates_valid_numeric_fields() -> None:
+    summary = summarize_lines(
+        [
+            "[LWD][perf][cloud] probe_consumed req=a cmd_wait_ms=10.0 probe_ms=2.0",
+            "[LWD][perf][cloud] probe_consumed req=b cmd_wait_ms=20.0 probe_ms=-1.0",
+            "unrelated log line",
+        ]
+    )
+
+    wait = summary["probe_consumed"]["cmd_wait_ms"]
+    assert wait == {
+        "count": 2,
+        "mean": 15.0,
+        "p50": 10.0,
+        "p95": 20.0,
+        "p99": 20.0,
+        "max": 20.0,
+    }
+    assert summary["probe_consumed"]["probe_ms"]["count"] == 1
