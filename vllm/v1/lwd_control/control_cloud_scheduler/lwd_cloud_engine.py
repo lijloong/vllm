@@ -1339,6 +1339,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if not arrived or request_ids is None:
             return
         touched: list[tuple[str, int, int]] = []
+        now = time.monotonic()
         for request_id, rows in arrived:
             try:
                 request_id, rows = str(request_id), int(rows)
@@ -1354,8 +1355,26 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             if rows > previous:
                 self.scheduler.lwd_recv_rows[request_id] = rows
                 touched.append((request_id, previous, rows))
+                if previous == 0:
+                    self._lwd_log_first_arrival(request_id, rows, now)
         if touched:
             lwd_logger.info("[LWD][cloud] arrival high watermarks updated: %s", touched)
+
+    def _lwd_log_first_arrival(self, request_id: str, rows: int, now: float) -> None:
+        """No-prefix timeline: the first UP rows of a request landed, which is
+        the cloud-side view of edge embed plus data-plane transfer."""
+        request = self.scheduler.requests.get(request_id)
+        if request is None:
+            return
+        request.lwd_first_arrival_at = now
+        notify_handled_at = getattr(request, "lwd_notify_handled_at", None)
+        lwd_logger.info(
+            "[LWD][perf][cloud] first_arrival req=%s rows=%d "
+            "notify_to_first_arrival_ms=%.1f",
+            request_id,
+            rows,
+            (now - notify_handled_at) * 1000 if notify_handled_at is not None else -1.0,
+        )
 
     def _lwd_log_cloud_concurrency(self) -> None:
         """Debug-level snapshot of this engine's concurrency: how many

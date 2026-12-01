@@ -14,6 +14,7 @@ the arrived-row high watermark is retained for readmission.
 from __future__ import annotations
 
 import itertools
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -121,6 +122,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
         if windows:
             self._lwd_verify_w2(out, windows, decode_exact)
             self._lwd_warn_under_scheduled(out, windows)
+            self._lwd_mark_prefill_start(out, windows)
         self._lwd_attach_request_metadata(out)
         self._lwd_attach_abort_notice(out)
         return out
@@ -361,6 +363,63 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 requested,
             )
 
+    @staticmethod
+    def _lwd_mark_prefill_start(
+        out: SchedulerOutput, windows: list[_LwdPrefillWindow]
+    ) -> None:
+        """No-prefix timeline: the first step a request's prefill window was
+        actually scheduled into (after the W2 gate, not the request to open it)."""
+        now = time.monotonic()
+        for window in windows:
+            request = window.request
+            scheduled = out.num_scheduled_tokens.get(request.request_id, 0)
+            if (
+                scheduled <= 0
+                or getattr(request, "lwd_prefill_start_at", None) is not None
+            ):
+                continue
+            request.lwd_prefill_start_at = now
+            notify_handled_at = getattr(request, "lwd_notify_handled_at", None)
+            arrival_at = getattr(request, "lwd_first_arrival_at", None)
+            lwd_logger.info(
+                "[LWD][perf][cloud] prefill_start req=%s rows=%d "
+                "notify_to_prefill_start_ms=%.1f arrival_to_prefill_start_ms=%.1f",
+                request.request_id,
+                scheduled,
+                (now - notify_handled_at) * 1000
+                if notify_handled_at is not None
+                else -1.0,
+                (now - arrival_at) * 1000 if arrival_at is not None else -1.0,
+            )
+
+    def _lwd_log_first_down(self, request_ids: list[str]) -> None:
+        """No-prefix timeline: the first DOWN carrier carrying a request, i.e.
+        its first token's hidden state left the cloud."""
+        now = time.monotonic()
+        for request_id in request_ids:
+            request = self.requests.get(request_id)
+            if (
+                request is None
+                or getattr(request, "lwd_first_down_at", None) is not None
+            ):
+                continue
+            request.lwd_first_down_at = now
+            notify_handled_at = getattr(request, "lwd_notify_handled_at", None)
+            arrival_at = getattr(request, "lwd_first_arrival_at", None)
+            prefill_start_at = getattr(request, "lwd_prefill_start_at", None)
+            lwd_logger.info(
+                "[LWD][perf][cloud] first_down req=%s notify_to_first_down_ms=%.1f "
+                "arrival_to_first_down_ms=%.1f prefill_start_to_first_down_ms=%.1f",
+                request_id,
+                (now - notify_handled_at) * 1000
+                if notify_handled_at is not None
+                else -1.0,
+                (now - arrival_at) * 1000 if arrival_at is not None else -1.0,
+                (now - prefill_start_at) * 1000
+                if prefill_start_at is not None
+                else -1.0,
+            )
+
     def _lwd_attach_request_metadata(self, out: SchedulerOutput) -> None:
         """Hand the whole-request values the edge announced to the runner."""
         for data in out.scheduled_new_reqs:
@@ -491,6 +550,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
         nonce_snapshot: dict[str, int],
     ) -> None:
         meta = self._lwd_carrier_to_meta(carrier)
+        self._lwd_log_first_down(meta.req_ids)
         committed = {
             out.request_id: len(out.new_token_ids)
             for outputs in engine_core_outputs.values()

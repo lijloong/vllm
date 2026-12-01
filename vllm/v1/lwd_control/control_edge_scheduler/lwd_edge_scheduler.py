@@ -542,6 +542,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 else {}
             )
             outputs, finished = self._lwd_deliver_unembed(notify, sampled)
+        elif batch is not None and batch.batch_type == LwdBatchType.LWD_EMBED:
+            self._lwd_log_embed_done(batch)
         # EMBED batches have no local accounting: progress was advanced
         # optimistically during scheduling.
         self._lwd_release_expired_admission_metadata()
@@ -657,6 +659,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             client_index = getattr(request, "client_index", 0)
             if sampled_token_ids:
                 request.append_output_token_ids(sampled_token_ids)
+                self._lwd_log_first_token(request)
                 if self.lwd_on_tokens is not None:
                     self.lwd_on_tokens(request)
             if finished_now and self.lwd_on_finish is not None:
@@ -886,6 +889,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         now = time.monotonic()
         for request_id in req_ids:
             request = self.requests.get(request_id)
+            if request is None:
+                continue
             ready_at = getattr(request, "lwd_ready_received_at", None)
             if ready_at is not None:
                 lwd_logger.info(
@@ -894,6 +899,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     (now - ready_at) * 1000,
                 )
                 del request.lwd_ready_received_at
+            self._lwd_log_first_range(request, now)
         account.register_batch(seqno, set(req_ids))
         # On successful send, assemble the EMBED batch and attach it to SO:
         # seqno is the pairing key of the data-plane tensor sent to the
@@ -914,6 +920,80 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             ),
         )
         self._lwd_aborted_req_ids[dp_idx] = []
+
+    @staticmethod
+    def _lwd_log_first_range(request: Request, now: float) -> None:
+        """No-prefix timeline: the first RangeNotify announced for a request.
+
+        The prefix path logs ``ready_to_first_range_ms`` instead; its READY
+        handling consumed ``lwd_request_notify_sent_at`` already, so the two
+        markers never log for the same request.
+        """
+        notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+        if (
+            notify_sent_at is None
+            or getattr(request, "lwd_first_range_at", None) is not None
+        ):
+            return
+        request.lwd_first_range_at = now
+        lwd_logger.info(
+            "[LWD][perf][edge] first_range req=%s notify_to_first_range_ms=%.1f",
+            request.request_id,
+            (now - notify_sent_at) * 1000,
+        )
+
+    def _lwd_log_embed_done(self, batch: LwdBatch) -> None:
+        """No-prefix timeline: the step that executed a request's EMBED batch
+        returned, so its UP frames are on the wire. Refill chunks re-announce
+        under the live seqno and are not a first-send point."""
+        meta = batch.batch_meta
+        if (
+            batch.seqno < 0
+            or not isinstance(meta, LwdEmbedBatch)
+            or getattr(meta, "is_refill", False)
+        ):
+            return
+        now = time.monotonic()
+        for request_id in meta.req_ids:
+            request = self.requests.get(request_id)
+            first_range_at = (
+                getattr(request, "lwd_first_range_at", None)
+                if request is not None
+                else None
+            )
+            if (
+                first_range_at is None
+                or getattr(request, "lwd_embed_done_at", None) is not None
+            ):
+                continue
+            request.lwd_embed_done_at = now
+            notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+            lwd_logger.info(
+                "[LWD][perf][edge] embed_done req=%s seqno=%d "
+                "first_range_to_embed_done_ms=%.1f notify_to_embed_done_ms=%.1f",
+                request_id,
+                batch.seqno,
+                (now - first_range_at) * 1000,
+                (now - notify_sent_at) * 1000 if notify_sent_at is not None else -1.0,
+            )
+
+    @staticmethod
+    def _lwd_log_first_token(request: Request) -> None:
+        """No-prefix timeline: the first token the edge delivered; the rest of
+        TTFT after this point is frontend/socket overhead."""
+        if getattr(request, "lwd_first_token_at", None) is not None:
+            return
+        now = time.monotonic()
+        request.lwd_first_token_at = now
+        notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+        embed_done_at = getattr(request, "lwd_embed_done_at", None)
+        lwd_logger.info(
+            "[LWD][perf][edge] first_token req=%s notify_to_first_token_ms=%.1f "
+            "embed_done_to_first_token_ms=%.1f",
+            request.request_id,
+            (now - notify_sent_at) * 1000 if notify_sent_at is not None else -1.0,
+            (now - embed_done_at) * 1000 if embed_done_at is not None else -1.0,
+        )
 
     def lwd_edge_build_refill(
         self, notify: LwdRefillNotify

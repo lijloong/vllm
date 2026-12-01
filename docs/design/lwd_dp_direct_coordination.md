@@ -544,6 +544,13 @@ next() -> LwdCloudDpTarget | None
 
 指标标签不使用 request ID 等高基数字段；request ID 仅用于日志和 trace。
 
+`[LWD][perf]` 日志时间线（`tools/lwd_probe_perf.py` 按 `[perf]` 后的 scope 聚合，如 `edge/direct/probe_batch`、`cloud/probe_consumed`）：
+
+- 协商段（已有）：`probe_batch`、`activate`、`admitted`（`negotiation_ms`）。
+- Edge no-prefix 段：`first_range.notify_to_first_range_ms`（RequestNotify → 首个 RangeNotify，即 Edge 排队等待）、`embed_done.first_range_to_embed_done_ms`（embed 计算 + UP 发送）、`first_token.notify_to_first_token_ms` / `embed_done_to_first_token_ms`（Edge 侧首个 token 交付）。
+- Cloud no-prefix 段：`first_arrival.notify_to_first_arrival_ms`（云侧视角的 Edge embed + 数据面传输）、`prefill_start.arrival_to_prefill_start_ms`（W2/预算排队）、`first_down.prefill_start_to_first_down_ms`（prefill 执行到首个 DOWN carrier）。
+- 边云时钟不同步，两侧各自以 RequestNotify 为起点计时，离线按 request_id 对齐；`-1` 表示该段不适用，汇总工具忽略。
+
 ### 10.2 正常请求的资源不变量
 
 对 N 个合格候选：

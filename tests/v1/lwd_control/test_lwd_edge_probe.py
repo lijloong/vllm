@@ -598,7 +598,7 @@ def test_probe_perf_log_summary_aggregates_valid_numeric_fields() -> None:
         ]
     )
 
-    wait = summary["probe_consumed"]["cmd_wait_ms"]
+    wait = summary["cloud/probe_consumed"]["cmd_wait_ms"]
     assert wait == {
         "count": 2,
         "mean": 15.0,
@@ -607,4 +607,4 @@ def test_probe_perf_log_summary_aggregates_valid_numeric_fields() -> None:
         "p99": 20.0,
         "max": 20.0,
     }
-    assert summary["probe_consumed"]["probe_ms"]["count"] == 1
+    assert summary["cloud/probe_consumed"]["probe_ms"]["count"] == 1
