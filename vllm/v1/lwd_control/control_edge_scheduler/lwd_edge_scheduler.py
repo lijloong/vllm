@@ -539,13 +539,14 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             embed_done_at = getattr(request, "lwd_embed_done_at", None)
             lwd_logger.info(
                 "[LWD][perf][edge] c2e_received req=%s down_seqno=%d "
-                "embed_done_to_c2e_ms=%.1f c2e_queue_wait_ms=%.1f",
+                "embed_done_to_c2e_ms=%.1f c2e_queue_wait_ms=%.1f queue_depth=%d",
                 request_id,
                 notify.down_seqno,
                 (received_at - embed_done_at) * 1000
                 if embed_done_at is not None
                 else -1.0,
                 (now - received_at) * 1000,
+                len(self.unembed_notify_queue),
             )
 
     def update_from_output(self, scheduler_output, model_runner_output):

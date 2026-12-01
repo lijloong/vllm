@@ -1437,6 +1437,30 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             max(0, block_pool.num_gpu_blocks - 1),
         )
 
+    def _lwd_log_c2e_sent(self, notify: LwdC2eNotify, send_seconds: float) -> None:
+        """Timeline: the first C2E carrying a request left the cloud engine,
+        i.e. the step's output is on the control plane. ``first_down`` was
+        logged when the carrier was appended; the gap is the engine-side
+        flush cost and any outbound-queue retry."""
+        now = time.monotonic()
+        for request_id in notify.req_ids:
+            request = self.scheduler.requests.get(request_id)
+            if (
+                request is None
+                or getattr(request, "lwd_first_c2e_sent_at", None) is not None
+            ):
+                continue
+            request.lwd_first_c2e_sent_at = now
+            first_down_at = getattr(request, "lwd_first_down_at", None)
+            lwd_logger.info(
+                "[LWD][perf][cloud] c2e_sent req=%s down_seqno=%d "
+                "first_down_to_c2e_sent_ms=%.1f c2e_send_ms=%.1f",
+                request_id,
+                notify.down_seqno,
+                (now - first_down_at) * 1000 if first_down_at is not None else -1.0,
+                send_seconds * 1000,
+            )
+
     def post_step(self, model_executed: bool) -> None:
         """Flush pending c2e to the edge at the end of the step (the
         scheduler only queues them; both native step paths reach this hook)."""
@@ -1463,7 +1487,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                         unwrap_req_id(request_id) for request_id in notify.req_ids
                     ],
                 )
+                send_started = time.monotonic()
                 self._lwd_send_until_queued(peer, restored)
+                self._lwd_log_c2e_sent(notify, time.monotonic() - send_started)
                 # Finished routes stay pinned until every pending C2E has
                 # flushed; later zero-accepted/retirement notices are legal.
                 for index, request_id in enumerate(notify.req_ids):

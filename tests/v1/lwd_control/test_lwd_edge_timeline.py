@@ -9,12 +9,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from collections.abc import Iterator
 from types import SimpleNamespace
 
-import pytest
-
-from vllm.lwd_logger import lwd_logger
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
     LwdEdgeScheduler,
@@ -26,31 +22,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
 
 DP = 1
 NONCE = 7
-
-
-class _Capture(logging.Handler):
-    def __init__(self, records: list[logging.LogRecord]) -> None:
-        super().__init__(level=logging.INFO)
-        self._records = records
-
-    def emit(self, record: logging.LogRecord) -> None:
-        self._records.append(record)
-
-
-@pytest.fixture
-def lwd_records() -> Iterator[list[logging.LogRecord]]:
-    """``lwd_logger`` does not propagate to the root logger, so caplog cannot
-    see it; capture on the logger itself for the duration of the test."""
-    records: list[logging.LogRecord] = []
-    handler = _Capture(records)
-    previous_level = lwd_logger.level
-    lwd_logger.setLevel(logging.INFO)
-    lwd_logger.addHandler(handler)
-    try:
-        yield records
-    finally:
-        lwd_logger.removeHandler(handler)
-        lwd_logger.setLevel(previous_level)
 
 
 def _scheduler() -> LwdEdgeScheduler:
@@ -118,6 +89,7 @@ def test_first_c2e_logs_receipt_wait_and_first_token_closes_the_segment(
     (received,) = _messages(lwd_records, "c2e_received", "r")
     assert "down_seqno=3" in received
     assert "embed_done_to_c2e_ms=50.0" in received
+    assert "queue_depth=0" in received
     queue_wait = float(received.split("c2e_queue_wait_ms=")[1].split()[0])
     assert queue_wait >= 0.0
 
@@ -175,7 +147,8 @@ def test_only_the_first_current_generation_c2e_marks_receipt(
         getattr(scheduler.requests["stale"], "lwd_first_c2e_received_at", None) is None
     )
     assert scheduler.requests["live"].lwd_first_c2e_received_at == now
-    assert len(_messages(lwd_records, "c2e_received", "live")) == 1
+    (live,) = _messages(lwd_records, "c2e_received", "live")
+    assert "queue_depth=1" in live, "one notify still queued behind the consumed one"
     assert _messages(lwd_records, "c2e_received", "stale") == []
 
 
