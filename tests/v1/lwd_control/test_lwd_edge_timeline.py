@@ -69,6 +69,9 @@ def _request(request_id: str, embed_done_at: float) -> SimpleNamespace:
         client_index=9,
         lwd_prefix_nonce=NONCE,
         is_finished=lambda: False,
+        # Timeline anchor as _lwd_admit_and_notify leaves it; the READY
+        # handshake consumes lwd_request_notify_sent_at, which is absent here.
+        lwd_timeline_notify_at=embed_done_at - 0.010,
         lwd_embed_done_at=embed_done_at,
         append_output_token_ids=lambda tokens: None,
     )
@@ -126,6 +129,28 @@ def test_first_c2e_logs_receipt_wait_and_first_token_closes_the_segment(
     assert "c2e_to_first_token_ms=" in first_token
     assert "unembed_to_first_token_ms=" in first_token
     assert "embed_done_to_first_token_ms=" in first_token
+    # The notify anchor survives the READY handshake, so the prefix path
+    # keeps its notify-relative segments too (anchor = embed_done - 10 ms).
+    notify_to_token = float(
+        first_token.split("notify_to_first_token_ms=")[1].split()[0]
+    )
+    assert 60.0 <= notify_to_token < 1000.0
+    assert request.lwd_first_c2e_received_at == received_at
+
+
+def test_first_range_measures_from_the_surviving_notify_anchor(
+    lwd_records: list[logging.LogRecord],
+) -> None:
+    now = time.monotonic()
+    request = _request("prefix", now - 0.300)
+    assert not hasattr(request, "lwd_request_notify_sent_at")
+
+    LwdEdgeScheduler._lwd_log_first_range(request, now)
+    LwdEdgeScheduler._lwd_log_first_range(request, now + 1.0)
+
+    (first_range,) = _messages(lwd_records, "first_range", "prefix")
+    assert "notify_to_first_range_ms=310.0" in first_range
+    assert request.lwd_first_range_at == now
 
 
 def test_only_the_first_current_generation_c2e_marks_receipt(

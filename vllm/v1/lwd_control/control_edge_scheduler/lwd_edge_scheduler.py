@@ -958,13 +958,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
 
     @staticmethod
     def _lwd_log_first_range(request: Request, now: float) -> None:
-        """No-prefix timeline: the first RangeNotify announced for a request.
-
-        The prefix path logs ``ready_to_first_range_ms`` instead; its READY
-        handling consumed ``lwd_request_notify_sent_at`` already, so the two
-        markers never log for the same request.
+        """Timeline: the first RangeNotify announced for a request, measured
+        from the notify anchor, which the READY handshake leaves in place so
+        the prefix path logs this too (with the READY wait included).
         """
-        notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+        notify_sent_at = getattr(request, "lwd_timeline_notify_at", None)
         if (
             notify_sent_at is None
             or getattr(request, "lwd_first_range_at", None) is not None
@@ -1002,7 +1000,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             ):
                 continue
             request.lwd_embed_done_at = now
-            notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+            notify_sent_at = getattr(request, "lwd_timeline_notify_at", None)
             lwd_logger.info(
                 "[LWD][perf][edge] embed_done req=%s seqno=%d "
                 "first_range_to_embed_done_ms=%.1f notify_to_embed_done_ms=%.1f",
@@ -1020,7 +1018,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             return
         now = time.monotonic()
         request.lwd_first_token_at = now
-        notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
+        notify_sent_at = getattr(request, "lwd_timeline_notify_at", None)
         embed_done_at = getattr(request, "lwd_embed_done_at", None)
         c2e_received_at = getattr(request, "lwd_first_c2e_received_at", None)
         unembed_scheduled_at = getattr(request, "lwd_first_unembed_scheduled_at", None)
