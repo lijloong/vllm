@@ -577,6 +577,19 @@ def test_probe_poll_budget_yaml_config() -> None:
         LwdTopology.from_dict(raw)
 
 
+def test_probe_responder_yaml_config() -> None:
+    raw = cloud_reuse(1)
+    coordination = raw["clouds"][0]["coordination"]
+    coordination_config = LwdTopology.from_dict(raw).clouds[0].coordination
+    assert coordination_config.probe_responder == "engine"
+    coordination["probe_responder"] = "threaded"
+    coordination_config = LwdTopology.from_dict(raw).clouds[0].coordination
+    assert coordination_config.probe_responder == "threaded"
+    coordination["probe_responder"] = "async"
+    with pytest.raises(ValueError):
+        LwdTopology.from_dict(raw)
+
+
 def test_explicit_gateway_coord_url_and_ipv6_derivation() -> None:
     raw = topology_payload("s1_single_instance_1dp.yaml")
     dp = raw["clouds"][0]["dp"][0]

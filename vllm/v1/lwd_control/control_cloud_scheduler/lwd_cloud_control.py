@@ -390,8 +390,80 @@ class LwdCloudControlBridge:
             future.set_result(event.get("usage"))
 
 
+def lwd_answer_probe(
+    command: dict[str, Any],
+    query: Any,
+    *,
+    responder: str,
+    snapshot_epoch: int = -1,
+    feed_backlog: int = -1,
+) -> dict[str, Any]:
+    """Reply event of one probe command.
+
+    Shared by the engine-thread poll and the off-thread responder so the two
+    paths cannot drift apart. ``snapshot_epoch``/``feed_backlog`` describe the
+    replica the responder answered from (-1 on the engine path).
+    """
+    manifest: LwdPrefixManifest = command["manifest"]
+    reply_key = command["reply_key"]
+    engine_index = command["engine_index"]
+    t_take = time.monotonic()
+    t_cmd = command.get("t_cmd")
+    t_wake = command.get("t_wake")
+    cmd_wait_ms = (t_take - t_cmd) * 1000.0 if t_cmd is not None else -1.0
+    ipc_wait_ms = (
+        (t_wake - t_cmd) * 1000.0 if t_cmd is not None and t_wake is not None else -1.0
+    )
+    engine_wait_ms = (t_take - t_wake) * 1000.0 if t_wake is not None else -1.0
+    deadline = command.get("deadline")
+    if deadline is not None and t_take >= deadline:
+        event: dict[str, Any] = {
+            "type": "probe",
+            "request_id": reply_key,
+            "engine_index": engine_index,
+            "ok": False,
+            "error": "probe command expired",
+        }
+    else:
+        try:
+            result = query.peek(manifest)
+            probe_ms = (time.monotonic() - t_take) * 1000.0
+            logger.info(
+                "[LWD][perf][cloud] probe_consumed req=%s "
+                "cmd_wait_ms=%.1f ipc_wait_ms=%.1f engine_wait_ms=%.1f "
+                "probe_ms=%.1f responder=%s snapshot_epoch=%d feed_backlog=%d",
+                manifest.request_id,
+                cmd_wait_ms,
+                ipc_wait_ms,
+                engine_wait_ms,
+                probe_ms,
+                responder,
+                snapshot_epoch,
+                feed_backlog,
+            )
+            event = {
+                "type": "probe",
+                "request_id": reply_key,
+                "engine_index": engine_index,
+                "ok": True,
+                "result": result,
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[LWD][ctrl] probe failed")
+            event = {
+                "type": "probe",
+                "request_id": reply_key,
+                "engine_index": engine_index,
+                "ok": False,
+                "error": str(exc),
+            }
+    event["t_event"] = time.monotonic()
+    return event
+
+
 class LwdCloudControlProcessor:
-    """Child-side non-blocking command poll using read-only prefix peeks."""
+    """Engine-thread fallback: non-blocking poll answering probes on the
+    engine thread (see ``lwd_probe_responder`` for the off-thread path)."""
 
     def __init__(
         self,
@@ -413,60 +485,9 @@ class LwdCloudControlProcessor:
             consumed += 1
             if command.get("type") != "probe":
                 continue
-            manifest: LwdPrefixManifest = command["manifest"]
-            reply_key = command["reply_key"]
-            engine_index = command["engine_index"]
-            t_take = time.monotonic()
-            t_cmd = command.get("t_cmd")
-            t_wake = command.get("t_wake")
-            cmd_wait_ms = (t_take - t_cmd) * 1000.0 if t_cmd is not None else -1.0
-            ipc_wait_ms = (
-                (t_wake - t_cmd) * 1000.0
-                if t_cmd is not None and t_wake is not None
-                else -1.0
+            self._event_queue.put(
+                lwd_answer_probe(command, coordinator, responder="engine")
             )
-            engine_wait_ms = (t_take - t_wake) * 1000.0 if t_wake is not None else -1.0
-            deadline = command.get("deadline")
-            if deadline is not None and t_take >= deadline:
-                event = {
-                    "type": "probe",
-                    "request_id": reply_key,
-                    "engine_index": engine_index,
-                    "ok": False,
-                    "error": "probe command expired",
-                }
-            else:
-                try:
-                    result = coordinator.peek(manifest)
-                    probe_ms = (time.monotonic() - t_take) * 1000.0
-                    logger.info(
-                        "[LWD][perf][cloud] probe_consumed req=%s "
-                        "cmd_wait_ms=%.1f ipc_wait_ms=%.1f engine_wait_ms=%.1f "
-                        "probe_ms=%.1f",
-                        manifest.request_id,
-                        cmd_wait_ms,
-                        ipc_wait_ms,
-                        engine_wait_ms,
-                        probe_ms,
-                    )
-                    event = {
-                        "type": "probe",
-                        "request_id": reply_key,
-                        "engine_index": engine_index,
-                        "ok": True,
-                        "result": result,
-                    }
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("[LWD][ctrl] probe failed")
-                    event = {
-                        "type": "probe",
-                        "request_id": reply_key,
-                        "engine_index": engine_index,
-                        "ok": False,
-                        "error": str(exc),
-                    }
-            event["t_event"] = time.monotonic()
-            self._event_queue.put(event)
         return consumed
 
 

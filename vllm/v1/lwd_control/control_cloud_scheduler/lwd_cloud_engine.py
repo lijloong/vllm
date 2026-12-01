@@ -43,6 +43,10 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdProbeQueryAdapter,
     init_lwd_prefix_cache,
 )
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_probe_responder import (
+    LwdPrefixIndexReplica,
+    LwdProbeResponder,
+)
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import (
     LwdBaseEngineCore,
 )
@@ -253,6 +257,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self.scheduler.lwd_prefix_hits = self._lwd_ledger.prefix_hits
         self._lwd_coord_pending: queue.Queue[dict[str, Any]] = queue.Queue()
         self._lwd_control_processor = None
+        self._lwd_probe_replica: LwdPrefixIndexReplica | None = None
+        self._lwd_probe_responder: LwdProbeResponder | None = None
         self.cloud_control_event_queue = getattr(
             self, "cloud_control_event_queue", None
         )
@@ -271,6 +277,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 self.cloud_control_event_queue,
                 poll_budget=coordination.probe_poll_budget,
             )
+            if coordination.probe_responder == "threaded":
+                self._lwd_probe_responder = self._lwd_build_probe_responder()
             threading.Thread(
                 target=self._lwd_coord_wake_loop,
                 name="lwd-ctrl-wake",
@@ -1063,18 +1071,41 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         LwdControlDiag.cloud_request_admitted(req_notify, sampling_params)
         return sampling_params
 
+    def _lwd_build_probe_responder(self) -> LwdProbeResponder:
+        """Threaded probe answering: the zero-hit adapter as is without prefix
+        caching, otherwise the real hit search over a hash-index replica."""
+        query = self._lwd_probe_query
+        assert query is not None
+        replica = None
+        if self._lwd_prefix_enabled:
+            manager = self.scheduler.kv_cache_manager
+            replica = LwdPrefixIndexReplica(
+                manager.coordinator,
+                hash_block_size=manager.block_pool.hash_block_size,
+                null_block=manager.block_pool.null_block,
+            )
+            replica.attach(manager.block_pool)
+            query = query.with_coordinator(replica.coordinator_view)
+        self._lwd_probe_replica = replica
+        assert self.cloud_control_event_queue is not None
+        return LwdProbeResponder(query, replica, self.cloud_control_event_queue)
+
     def _lwd_coord_wake_loop(self) -> None:
-        """Move MP commands to a local queue and wake the engine thread."""
+        """Hand MP commands to the probe responder, or when it declines (not a
+        probe, replica invalid) to a local queue that wakes the engine thread."""
         command_queue = self.cloud_control_command_queue
         assert command_queue is not None, (
             "[LWD] coordination wake loop requires the control command queue"
         )
+        responder = self._lwd_probe_responder
         while True:
             try:
                 command = command_queue.get()
             except (EOFError, OSError):
                 return
             command["t_wake"] = time.monotonic()
+            if responder is not None and responder.answer(command):
+                continue
             self._lwd_coord_pending.put(command)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
@@ -1082,6 +1113,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         probe_query = getattr(self, "_lwd_probe_query", None)
         if probe_query is None:
             return
+        replica = getattr(self, "_lwd_probe_replica", None)
+        if replica is not None:
+            replica.resync_if_needed()
         processor = getattr(
             self, "cloud_control_processor", self._lwd_control_processor
         )

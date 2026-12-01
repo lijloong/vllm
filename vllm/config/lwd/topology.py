@@ -29,6 +29,7 @@ LwdId = Annotated[int, Field(strict=True, ge=0)]
 LwdCount = Annotated[int, Field(strict=True, ge=1)]
 LwdPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 LwdString = Annotated[StrictStr, Field(pattern=r"\S")]
+LwdProbeResponder = Literal["engine", "threaded"]
 LwdPositiveSeconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
 
 
@@ -284,6 +285,11 @@ class LwdCoordination:
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
+    probe_responder: LwdProbeResponder = "engine"
+    """``threaded`` answers HTTP probes on the control IO thread from a
+    cached-block-hash replica instead of the engine thread's poll points. The
+    reply is a routing hint; ``reserve()`` on the engine thread still decides
+    the authoritative hit."""
     # Shared
     connect_timeout: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = (
         10.0
