@@ -183,6 +183,7 @@ def test_processor_poll_logs_engine_responder(
         "responder=engine" in record.message and "engine_wait_ms=" in record.message
         for record in caplog.records
     )
+    assert any("hit_tokens=0" in record.message for record in caplog.records)
 
 
 def test_responder_answers_placement_only_probes_and_declines_others() -> None:

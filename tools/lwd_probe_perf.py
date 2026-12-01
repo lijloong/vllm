@@ -17,7 +17,7 @@ _EVENT_RE = re.compile(r"\]\s+([A-Za-z_][A-Za-z0-9_]*)\s")
 _SCOPED_EVENT_RE = re.compile(r"\[perf\]((?:\[[^\]]+\])*)\s+([A-Za-z_][A-Za-z0-9_]*)\s")
 _TAG_RE = re.compile(r"\[([^\]]+)\]")
 _METRIC_RE = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_ms|_bytes|_count|_total|_retries))"
+    r"\b([A-Za-z_][A-Za-z0-9_]*(?:_ms|_bytes|_count|_total|_retries|_tokens))"
     r"=(-?\d+(?:\.\d+)?)\b"
 )
 

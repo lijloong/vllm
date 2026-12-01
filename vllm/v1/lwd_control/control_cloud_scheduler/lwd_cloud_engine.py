@@ -513,7 +513,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_publish_usage_start(request)
             lwd_logger.info(
                 "[LWD][perf][cloud] admitted req=%s add_queue_wait_ms=%.1f "
-                "reserve_ms=0.0 native_add_ms=%.1f",
+                "reserve_ms=0.0 hit_tokens=0 native_add_ms=%.1f",
                 request_id,
                 add_queue_wait_ms,
                 native_add_ms,
@@ -571,10 +571,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
         lwd_logger.info(
             "[LWD][perf][cloud] admitted req=%s add_queue_wait_ms=%.1f "
-            "reserve_ms=%.1f native_add_ms=%.1f",
+            "reserve_ms=%.1f hit_tokens=%d native_add_ms=%.1f",
             request_id,
             add_queue_wait_ms,
             reserve_ms,
+            hit_tokens,
             native_add_ms,
         )
         self._lwd_send_prefix_ready(request_id, hit_tokens, nonce)

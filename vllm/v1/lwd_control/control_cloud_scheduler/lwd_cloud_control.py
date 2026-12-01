@@ -431,12 +431,14 @@ def lwd_answer_probe(
             logger.info(
                 "[LWD][perf][cloud] probe_consumed req=%s "
                 "cmd_wait_ms=%.1f ipc_wait_ms=%.1f engine_wait_ms=%.1f "
-                "probe_ms=%.1f responder=%s snapshot_epoch=%d feed_backlog=%d",
+                "probe_ms=%.1f hit_tokens=%d responder=%s snapshot_epoch=%d "
+                "feed_backlog=%d",
                 manifest.request_id,
                 cmd_wait_ms,
                 ipc_wait_ms,
                 engine_wait_ms,
                 probe_ms,
+                result.hit_tokens,
                 responder,
                 snapshot_epoch,
                 feed_backlog,

@@ -6,10 +6,12 @@ back to the engine path until the engine thread resyncs the replica."""
 
 from __future__ import annotations
 
+import logging
 import queue
 import time
 from typing import Any
 
+import pytest
 import torch
 
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -18,6 +20,9 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
+    lwd_answer_probe,
 )
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdProbeQueryAdapter,
@@ -172,6 +177,38 @@ def test_responder_falls_back_until_the_engine_thread_resyncs() -> None:
     assert replica.resync_if_needed()
     assert responder.answer(command)
     assert events.get_nowait()["result"].hit_tokens == BLOCK_SIZE
+
+
+def test_answer_probe_logs_the_hit_it_answered_from(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO)
+    manager = _manager()
+    pool = manager.block_pool
+    replica = _replica(manager)
+    _, view = _adapter(manager, replica)
+    _cache(pool, _digest(0), pool.blocks[1])
+    _cache(pool, _digest(1), pool.blocks[2])
+    assert replica.synchronize()
+    now = time.monotonic()
+    command = {
+        "type": "probe",
+        "manifest": _manifest("hit"),
+        "reply_key": "hit#1:0:0:0",
+        "engine_index": 0,
+        "t_cmd": now,
+        "t_wake": now,
+    }
+
+    event = lwd_answer_probe(command, view, responder="threaded")
+
+    assert event["result"].hit_tokens == 2 * BLOCK_SIZE
+    assert any(
+        "probe_consumed req=hit" in record.message
+        and "hit_tokens=32" in record.message
+        and "responder=threaded" in record.message
+        for record in caplog.records
+    )
 
 
 def test_overflowed_replica_recovers_the_full_live_key_set() -> None:

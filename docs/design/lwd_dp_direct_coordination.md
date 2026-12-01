@@ -583,7 +583,7 @@ next() -> LwdCloudDpTarget | None
 
 `[LWD][perf]` 日志时间线（`tools/lwd_probe_perf.py` 按 `[perf]` 后的 scope 聚合，如 `edge/direct/probe_batch`、`cloud/probe_consumed`）：
 
-- 协商段（已有）：`probe_batch`、`activate`、`admitted`（`negotiation_ms`）。
+- 协商段（已有）：`probe_batch`、`activate`、`admitted`（`negotiation_ms`）。命中分布：`cloud/probe_consumed.hit_tokens`（probe 在副本/live map 上看到的）与 `cloud/admitted.hit_tokens`（RequestNotify 时 `reserve()` 权威重算的），两者之差就是 probe 与 reserve 之间被淘汰的量。
 - Edge no-prefix 段：`first_range.notify_to_first_range_ms`（RequestNotify → 首个 RangeNotify，即 Edge 排队等待）、`embed_done.first_range_to_embed_done_ms`（embed 计算 + UP 发送）、`c2e_received.embed_done_to_c2e_ms` / `c2e_queue_wait_ms`（IO 线程收到首个 C2E notify 的时刻随 notify 入队，引擎线程消费时算出 Edge 侧 UP→云 prefill→DOWN→C2E 的总跨度，以及 notify 等引擎线程排 UNEMBED 的时间）、`first_token.notify_to_first_token_ms` / `embed_done_to_first_token_ms` / `c2e_to_first_token_ms` / `unembed_to_first_token_ms`（Edge 侧首个 token 交付；最后一段是 UNEMBED 批从排入 step 到交付的执行时间）。
 - Cloud no-prefix 段：`first_arrival.notify_to_first_arrival_ms`（云侧视角的 Edge embed + 数据面传输）、`prefill_start.arrival_to_prefill_start_ms`（W2/预算排队）、`first_down.prefill_start_to_first_down_ms`（prefill 执行到首个 DOWN carrier）。
 - 边云时钟不同步，两侧各自以 RequestNotify 为起点计时，离线按 request_id 对齐；`-1` 表示该段不适用，汇总工具忽略。
