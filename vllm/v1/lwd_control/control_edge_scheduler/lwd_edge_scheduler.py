@@ -182,9 +182,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # block hash chain for cloud-side hits.
         self.kv_cache_manager.enable_caching = False
         # c2e notify queue: appended by the control-plane IO thread with the
-        # delivering link's dp_idx, consumed within a scheduling step to
-        # produce an UNEMBED batch
-        self.unembed_notify_queue: deque[tuple[LwdConnectionId, LwdC2eNotify]] = deque()
+        # delivering link's dp_idx and the IO-thread receipt time, consumed
+        # within a scheduling step to produce an UNEMBED batch
+        self.unembed_notify_queue: deque[
+            tuple[LwdConnectionId, LwdC2eNotify, float]
+        ] = deque()
         # Per-model-family admission metadata: whole-prompt M-RoPE
         # positions for multimodal families. Computed once at admission from
         # the real prompt (only the edge holds it) and announced with the
@@ -509,9 +511,42 @@ class LwdEdgeScheduler(LwdBaseScheduler):
     def _lwd_schedule_unembed(self) -> SchedulerOutput:
         """Consume a c2e notify to produce an UNEMBED batch."""
         if self.unembed_notify_queue:
-            dp_idx, notify = self.unembed_notify_queue.popleft()
+            dp_idx, notify, received_at = self.unembed_notify_queue.popleft()
+            self._lwd_log_first_c2e(notify, received_at)
             return lwd_build_unembed_batch(dp_idx, notify)
         return SchedulerOutput.make_empty()
+
+    def _lwd_log_first_c2e(self, notify: LwdC2eNotify, received_at: float) -> None:
+        """No-prefix timeline: the first cloud result of a request reached the
+        edge control plane at ``received_at`` (IO thread) and only now, on the
+        engine thread, is scheduled into an UNEMBED batch. Stale generations
+        are skipped exactly like delivery skips them."""
+        now = time.monotonic()
+        prefix_nonces = notify.prefix_nonces
+        for index, request_id in enumerate(notify.req_ids):
+            request = self.requests.get(request_id)
+            if (
+                request is None
+                or getattr(request, "lwd_first_c2e_received_at", None) is not None
+            ):
+                continue
+            if prefix_nonces and prefix_nonces[index] != getattr(
+                request, "lwd_prefix_nonce", 0
+            ):
+                continue
+            request.lwd_first_c2e_received_at = received_at
+            request.lwd_first_unembed_scheduled_at = now
+            embed_done_at = getattr(request, "lwd_embed_done_at", None)
+            lwd_logger.info(
+                "[LWD][perf][edge] c2e_received req=%s down_seqno=%d "
+                "embed_done_to_c2e_ms=%.1f c2e_queue_wait_ms=%.1f",
+                request_id,
+                notify.down_seqno,
+                (received_at - embed_done_at) * 1000
+                if embed_done_at is not None
+                else -1.0,
+                (now - received_at) * 1000,
+            )
 
     def update_from_output(self, scheduler_output, model_runner_output):
         """LWD harvest (the return value is the engine step output; none of
@@ -987,12 +1022,19 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         request.lwd_first_token_at = now
         notify_sent_at = getattr(request, "lwd_request_notify_sent_at", None)
         embed_done_at = getattr(request, "lwd_embed_done_at", None)
+        c2e_received_at = getattr(request, "lwd_first_c2e_received_at", None)
+        unembed_scheduled_at = getattr(request, "lwd_first_unembed_scheduled_at", None)
         lwd_logger.info(
             "[LWD][perf][edge] first_token req=%s notify_to_first_token_ms=%.1f "
-            "embed_done_to_first_token_ms=%.1f",
+            "embed_done_to_first_token_ms=%.1f c2e_to_first_token_ms=%.1f "
+            "unembed_to_first_token_ms=%.1f",
             request.request_id,
             (now - notify_sent_at) * 1000 if notify_sent_at is not None else -1.0,
             (now - embed_done_at) * 1000 if embed_done_at is not None else -1.0,
+            (now - c2e_received_at) * 1000 if c2e_received_at is not None else -1.0,
+            (now - unembed_scheduled_at) * 1000
+            if unembed_scheduled_at is not None
+            else -1.0,
         )
 
     def lwd_edge_build_refill(

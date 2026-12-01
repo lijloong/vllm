@@ -497,7 +497,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 len(msg.req_ids),
                 msg.hidden_num_elements,
             )
-            self.scheduler.unembed_notify_queue.append((connection_id, msg))
+            self.scheduler.unembed_notify_queue.append(
+                (connection_id, msg, time.monotonic())
+            )
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
             return True
         return False
