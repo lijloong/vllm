@@ -935,7 +935,11 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     (now - ready_at) * 1000,
                 )
                 del request.lwd_ready_received_at
-            self._lwd_log_first_range(request, now)
+            if getattr(request, "lwd_first_range_at", None) is None:
+                request.lwd_first_range_at = now
+                self._lwd_log_first_range(request, now)
+                # A refill held back until this first range can go out now.
+                self._lwd_flush_deferred_refill(request)
         account.register_batch(seqno, set(req_ids))
         # On successful send, assemble the EMBED batch and attach it to SO:
         # seqno is the pairing key of the data-plane tensor sent to the
@@ -964,17 +968,39 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         the prefix path logs this too (with the READY wait included).
         """
         notify_sent_at = getattr(request, "lwd_timeline_notify_at", None)
-        if (
-            notify_sent_at is None
-            or getattr(request, "lwd_first_range_at", None) is not None
-        ):
+        if notify_sent_at is None:
             return
-        request.lwd_first_range_at = now
         lwd_logger.info(
             "[LWD][perf][edge] first_range req=%s notify_to_first_range_ms=%.1f",
             request.request_id,
             (now - notify_sent_at) * 1000,
         )
+
+    def lwd_edge_defer_refill(self, notify: LwdRefillNotify) -> None:
+        """Hold a refill until the request's first RangeNotify is out (the
+        cloud stager seeds its stage floor from that first chunk)."""
+        self._lwd_deferred_refills = getattr(self, "_lwd_deferred_refills", {})
+        self._lwd_deferred_refills[notify.request_id] = notify
+
+    def _lwd_flush_deferred_refill(self, request: Request) -> None:
+        deferred = getattr(self, "_lwd_deferred_refills", None)
+        if not deferred:
+            return
+        notify = deferred.pop(request.request_id, None)
+        if notify is None:
+            return
+        outputs = self.lwd_edge_build_refill(notify)
+        if outputs is None:
+            lwd_logger.error(
+                "[edge-refill] deferred req=%s cannot be served", request.request_id
+            )
+            if self.lwd_refill_abort is None:
+                raise RuntimeError(
+                    f"[LWD] refill abort channel is not wired for {request.request_id}"
+                )
+            self.lwd_refill_abort(request.request_id)
+            return
+        self.lwd_edge_queue_refill(outputs)
 
     def _lwd_log_embed_done(self, batch: LwdBatch) -> None:
         """No-prefix timeline: the step that executed a request's EMBED batch
@@ -1202,6 +1228,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             for output in getattr(self, "_lwd_pending_refills", ())
             if not aborted.intersection(output.lwd_batch.batch_meta.req_ids)
         )
+        deferred = getattr(self, "_lwd_deferred_refills", None)
+        if deferred:
+            for request_id in aborted:
+                deferred.pop(request_id, None)
         routed_aborts = []
         for request_id in request_ids:
             dp_idx = self._lwd_dp_of_settling(request_id)

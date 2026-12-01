@@ -304,6 +304,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             prefix_alignment_required=self._lwd_prefix_state.alignment_required,
             prefix_use_eagle=self._lwd_prefix_state.use_eagle,
             prefix_hash_block_size=prefix_hash_block_size,
+            prefix_replay_tokens=getattr(self.scheduler, "prefix_replay_tokens", 0),
         )
         self._lwd_register_recv_hint()
         # Business messages are handed to the engine input queue. Request,
@@ -557,6 +558,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             )
             self._lwd_send_prefix_ready(request_id, 0, nonce, error=str(exc))
             return
+        hit_tokens = self._lwd_truncate_to_edge_start(request, hit_tokens)
         add_started = time.monotonic()
         try:
             super().add_request(request, request_wave)
@@ -569,6 +571,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             raise
         self._lwd_publish_usage_start(request)
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
+        self._lwd_refill_edge_shortfall(request, hit_tokens)
         lwd_logger.info(
             "[LWD][perf][cloud] admitted req=%s add_queue_wait_ms=%.1f "
             "reserve_ms=%.1f hit_tokens=%d native_add_ms=%.1f",
@@ -579,6 +582,64 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             native_add_ms,
         )
         self._lwd_send_prefix_ready(request_id, hit_tokens, nonce)
+
+    def _lwd_truncate_to_edge_start(self, request: Request, hit_tokens: int) -> int:
+        """Speculative admission: the edge embeds from its probe hit, so a
+        larger reservation can never be consumed below that row. Truncate it
+        to the edge's boundary; a smaller one is handled by the refill below.
+        Returns the hit the cloud schedules from."""
+        predicted = getattr(request, "lwd_prefix_start", 0)
+        if (
+            not getattr(request, "lwd_prefix_speculative", False)
+            or predicted <= 0
+            or hit_tokens <= predicted
+        ):
+            return hit_tokens
+        reservations = self.scheduler.lwd_prefix_reservations
+        coordinator = self.scheduler.kv_cache_manager.coordinator
+        groups, hit, uncached = coordinator.find_longest_cache_hit(
+            request.block_hashes,
+            max_cache_hit_length=max(0, request.num_prompt_tokens - 1),
+        )
+        reservations.release(request.request_id)
+        reservations.reserve_hit(
+            request,
+            reservations.truncate(groups, predicted),
+            predicted,
+            hit + uncached if uncached else 0,
+        )
+        request.lwd_resume_cap_tokens = predicted  # type: ignore[attr-defined]
+        lwd_logger.info(
+            "[LWD][prefix] speculative req=%s probe_hit=%d reserved=%d: "
+            "reservation truncated to the edge boundary",
+            request.request_id,
+            predicted,
+            hit_tokens,
+        )
+        return predicted
+
+    def _lwd_refill_edge_shortfall(self, request: Request, hit_tokens: int) -> None:
+        """Speculative admission: rows the probe reported cached but the
+        reservation did not find are below the edge's embed start, so the edge
+        never sends them unless asked. Gate the request on a refill of that
+        span; ``lwd_refill_done`` lifts the gate once the rows land."""
+        predicted = getattr(request, "lwd_prefix_start", 0)
+        if not getattr(request, "lwd_prefix_speculative", False) or predicted <= 0:
+            return
+        edge_start = self._lwd_prefix_replay_start(request, predicted)
+        need_start = self._lwd_prefix_replay_start(request, hit_tokens)
+        if need_start >= edge_start:
+            return
+        lwd_logger.info(
+            "[LWD][prefix] speculative req=%s probe_hit=%d reserved=%d: "
+            "refilling rows [%d, %d)",
+            request.request_id,
+            predicted,
+            hit_tokens,
+            need_start,
+            edge_start,
+        )
+        self.scheduler.lwd_request_refill(request, need_start, edge_start, hit_tokens)
 
     def _lwd_register_recv_hint(self) -> None:
         """[LWD][pre-recv] Early receive: the hint delivery channel =
@@ -1041,6 +1102,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request.lwd_mrope_positions = req_notify.mrope_positions
         request.lwd_image_placeholder_spans = list(req_notify.image_placeholder_spans)
         request.lwd_prefix_nonce = req_notify.prefix_nonce
+        # A speculative edge already embeds from its probe hit: that row is
+        # the stager's floor and the cloud schedules no lower than it.
+        request.lwd_prefix_speculative = req_notify.prefix_speculative
+        request.lwd_prefix_start = req_notify.prefix_hit_tokens
         request.lwd_wire_hashes_adopted = (
             local_hasher is not None and len(req_notify.block_hashes) == expected
         )

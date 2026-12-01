@@ -118,11 +118,12 @@ def test_first_range_measures_from_the_surviving_notify_anchor(
     assert not hasattr(request, "lwd_request_notify_sent_at")
 
     LwdEdgeScheduler._lwd_log_first_range(request, now)
-    LwdEdgeScheduler._lwd_log_first_range(request, now + 1.0)
 
     (first_range,) = _messages(lwd_records, "first_range", "prefix")
     assert "notify_to_first_range_ms=310.0" in first_range
-    assert request.lwd_first_range_at == now
+    # The once-per-request marker belongs to lwd_edge_notify_range, which
+    # also flushes a deferred refill after this log.
+    assert not hasattr(request, "lwd_first_range_at")
 
 
 def test_only_the_first_current_generation_c2e_marks_receipt(

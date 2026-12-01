@@ -174,6 +174,8 @@ edges:
       placement_only: false
       tenant_key_file: /etc/lwd/tenant.key
       consumer_id: consumer-a
+      # true: 等云侧 READY 再调度（默认）；false: 按 probe 命中直接 enqueue，READY 纠偏，见 6.6
+      ready_wait: true
       probe_timeout: 25.0
       enforce_mm_abi_match: true
     dp:
@@ -418,6 +420,37 @@ usage key = (canonical_request_id(edge_id, request_id), dp_idx, probe_nonce)
 - API key（若启用）与访问日志关联。
 
 不能因监听增多而只在 dp0 执行鉴权。
+
+### 6.6 不等 READY：speculative 准入（`ready_wait: false`）
+
+默认流程里 Edge 要等云侧 READY 才 enqueue，READY 的产生（云 `add_request` → `reserve()`）和消费（Edge `handle_client_request`）都落在两个引擎线程的 step 边界上。prefix-on 压测中 `notify_ready_ms` P50 312 ms / P95 772 ms，`reserve_ms` 本身只有 0.1 ms——等待的全是 step，而且云 step 越长（miss 请求 1.5 s 的 prefill）它越长。
+
+`coordination.ready_wait: false`（边侧字段）把 READY 从准入闸门改成纠偏回执：
+
+```mermaid
+sequenceDiagram
+    participant E as Edge
+    participant C as Cloud
+    E->>C: RequestNotify(prefix_hit_tokens=H, prefix_speculative=true)
+    Note over E: 立即以 num_computed_tokens=H−R enqueue（R=云公告的 prefix_replay_tokens）
+    E->>C: 首个 RangeNotify / UP 行从 H−R 起
+    C->>C: reserve() → H′
+    alt H′ > H
+        C->>C: 预约截到 H（多出的命中不用）
+    else H′ < H
+        C->>E: RefillNotify([H′−R, H−R))，请求进 refill gate
+    end
+    C->>E: READY(hit=有效命中, replay_start)
+    Note over E: 只记账；error → abort（云未 ADD）
+```
+
+不变量：
+
+- **stager floor = Edge 首个 chunk 的 offset**（云侧 host stage 以首个 chunk `seed_prefix`，refill 行必须落在 floor 之下且不能越过）。因此云侧把 `prefix_hit_tokens − R` 当作 Edge 起点：H′ 大于它就把预约截到它（`_lwd_truncate_to_edge_start`），小于它就为 `[H′−R, H−R)` 发 refill 并把请求挡在 `_lwd_refill_gate` 外（`_lwd_refill` 通道复用重准入那套）；refill 行到齐后 stager 报 `refill_done`，floor 落到 H′−R，调度从 H′ 起。
+- **refill 不能是该请求的第一个 chunk**：否则 stager 会把 refill 的 offset 当成 embed 起点，`refill_done` 永远不发。Edge 在首个 RangeNotify 发出前收到 refill 时先扣住（`lwd_edge_defer_refill`），`lwd_edge_notify_range` 发完首块再放行。
+- 权威命中仍是云侧 `reserve()`；Edge 的 probe 命中只是起点预测，probe 多报 → refill 补齐，probe 少报 → 云截到预测值多算几个 block，`fail-closed` 不变：READY error/超时 → Edge 本地 abort（此时云未 ADD）。
+- 协议：`LwdRequestNotify.prefix_speculative`（边→云）、`LwdCloudParamsNotify.prefix_replay_tokens`（云→边，让两边的起点公式一致）；字段带默认值，旧消息可解。`ready_wait: false` 要求边云同一构建，旧云会忽略 speculative 标志按老流程回 READY，导致 refill 不发、请求在 stager 处停住。
+- 观测：`[prefix] READY ... speculative=1` 带 `probe_hit`，`[LWD][prefix] speculative ... refilling rows [a, b)` / `reservation truncated` 记录每次纠偏。
 
 ## 7. 云侧监听与 Bridge 改造
 

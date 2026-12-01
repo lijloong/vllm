@@ -99,7 +99,14 @@ class LwdRequestNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call
     Native nonce negotiation ignores this field and uses its reservation. The
     gateway path must consume the same snapshot at this boundary (or discard a
     stale reservation for a fail-open zero hit), never renegotiate the hit.
+    With ``prefix_speculative`` the direct path reads it as the boundary the
+    edge already embeds from.
     """
+    prefix_speculative: bool = False
+    """The edge enqueued this request at ``prefix_hit_tokens`` without waiting
+    for READY. The cloud then treats that boundary as the staging floor: it
+    truncates a larger reservation to it and refills any rows below it that
+    are not cached, instead of letting READY re-negotiate the hit."""
     structured_outputs: str = ""
     """`lwd_encode_structured_outputs` wire JSON of the validated
     `StructuredOutputsParams`; empty for a plain request. The cloud rebuilds
@@ -244,6 +251,10 @@ class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[
     prefix_alignment_required: bool = False
     prefix_use_eagle: bool = False
     prefix_hash_block_size: int = 0
+    prefix_replay_tokens: int = 0
+    """Rows before a hit that the cloud re-feeds for bounded replay (MTP
+    draft states). The edge predicts its embed start from it when it enqueues
+    before READY, so both sides land on the same first row."""
 
 
 class LwdPrefixReadyNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]

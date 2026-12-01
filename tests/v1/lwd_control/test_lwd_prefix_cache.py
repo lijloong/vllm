@@ -331,6 +331,9 @@ def test_readmission_clamp_uses_fine_grained_alignment() -> None:
         _lwd_refill_gate=set(),
         _lwd_refill_pending={},
         lwd_refill_sender=lambda *args: refill_calls.append(args),
+        lwd_request_refill=lambda request, start, floor, hit: (
+            LwdCloudScheduler.lwd_request_refill(state, request, start, floor, hit)
+        ),
     )
     request = SimpleNamespace(
         request_id="r",
@@ -370,6 +373,9 @@ def test_readmission_preserves_junction_when_arrival_clamps_hit() -> None:
         _lwd_refill_gate=set(),
         _lwd_refill_pending={},
         lwd_refill_sender=Mock(),
+        lwd_request_refill=lambda request, start, floor, hit: (
+            LwdCloudScheduler.lwd_request_refill(state, request, start, floor, hit)
+        ),
     )
     request = _request(floor=6400)
     request.num_prompt_tokens = 6656

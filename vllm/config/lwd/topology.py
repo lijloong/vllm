@@ -282,6 +282,11 @@ class LwdCoordination:
     placement_only: StrictBool = False
     tenant_key_file: LwdString | None = None
     consumer_id: LwdString | None = None
+    ready_wait: StrictBool = True
+    """Edge waits for the cloud's READY before scheduling a prefix request.
+    False enqueues at the probe hit right after RequestNotify; the cloud then
+    refills any rows the probe over-reported (needs both sides on a build
+    that understands ``prefix_speculative``)."""
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32

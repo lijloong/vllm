@@ -590,6 +590,19 @@ def test_probe_responder_yaml_config() -> None:
         LwdTopology.from_dict(raw)
 
 
+def test_ready_wait_yaml_config() -> None:
+    assert (
+        LwdTopology.from_dict(cloud_reuse(1)).clouds[0].coordination.ready_wait is True
+    )
+    raw = topology_payload("s1_single_instance_1dp.yaml")
+    raw["edges"][0]["coordination"] = {"enabled": True, "ready_wait": False}
+    edge_coordination = LwdTopology.from_dict(raw).edges[0].coordination
+    assert edge_coordination.ready_wait is False
+    raw["edges"][0]["coordination"] = {"enabled": True, "ready_wait": "no"}
+    with pytest.raises(ValueError):
+        LwdTopology.from_dict(raw)
+
+
 def test_explicit_gateway_coord_url_and_ipv6_derivation() -> None:
     raw = topology_payload("s1_single_instance_1dp.yaml")
     dp = raw["clouds"][0]["dp"][0]
