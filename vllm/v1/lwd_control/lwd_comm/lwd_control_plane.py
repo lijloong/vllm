@@ -80,6 +80,10 @@ _LWD_SHUTDOWN_JOIN_TIMEOUT_S = 5.0
 _LWD_OUTBOUND_RCVHWM = 1
 # A fixed name is safe: inproc endpoints are scoped to the plane's own context.
 _LWD_OUTBOUND_PATH = "inproc://lwd-ctrl-out"
+# Perf: log a control-plane stage only when it is slow enough to matter, so a
+# healthy run stays quiet and a stall shows up as a [LWD][perf][ctrl] line.
+_LWD_PERF_LOG_MS = 2.0
+_LWD_ITER_LOG_MS = 20.0
 
 
 class LwdPeerNotRegisteredError(RuntimeError):
@@ -214,9 +218,13 @@ class LwdControlSender:
         outbound_path: str,
         send_queue_max: int,
         registered_peers: _LwdRegisteredPeers,
+        stamps: deque[float],
     ) -> None:
         self._registered_peers = registered_peers
         self._owner_thread = threading.get_ident()
+        # Single producer (this thread) / single consumer (the IO thread) FIFO
+        # of enqueue times, in the same order as the inproc pipe delivers.
+        self._stamps = stamps
         sock = ctx.socket(zmq.PUSH)
         sock.setsockopt(zmq.SNDHWM, send_queue_max)
         sock.setsockopt(zmq.LINGER, 0)
@@ -248,6 +256,7 @@ class LwdControlSender:
             self._socket.send_multipart((lwd_encode_peer(peer), payload), zmq.NOBLOCK)
         except zmq.Again:
             return False
+        self._stamps.append(time.monotonic())
         return True
 
     def close(self) -> None:
@@ -294,8 +303,11 @@ class LwdControlPlane(ABC):
         # FIFO applies backpressure through the shared inproc socket rather
         # than dropping an already-accepted payload; inbound IO stays live.
         self._num_dropped: dict[LwdPeer, int] = {}
-        self._held: dict[LwdPeer, deque[bytes]] = {}
+        self._held: dict[LwdPeer, deque[tuple[bytes, float | None]]] = {}
         self._held_since: dict[LwdPeer, float] = {}
+        # Enqueue times of payloads the sender queued, consumed in order by
+        # _drain_outbound to measure engine-thread -> wire latency.
+        self._outbound_stamps: deque[float] = deque()
 
     def start(self, listener: LwdControlListener) -> LwdControlSender:
         """Open the link on a new IO thread and return the outbound handle.
@@ -331,6 +343,7 @@ class LwdControlPlane(ABC):
             _LWD_OUTBOUND_PATH,
             self.spec.config.send_queue_max,
             self._registered_peers,
+            self._outbound_stamps,
         )
         return self._sender
 
@@ -401,13 +414,34 @@ class LwdControlPlane(ABC):
         while not self._stop.is_set():
             # Drain the inproc queue while peer FIFOs have room. Blocked peers
             # retain their FIFOs; inbound traffic continues to be processed.
+            started = time.monotonic()
             poller.poll(_LWD_IO_POLL_TICK_MS)
+            polled = time.monotonic()
             self._drain_inbound(transport)
             if self._stop.is_set():
                 return
+            inbound_done = time.monotonic()
             self._drain_outbound(transport, outbound)
+            outbound_done = time.monotonic()
             self._drain_pending(transport, poller)
+            pending_done = time.monotonic()
             self._on_tick(transport, time.monotonic())
+            tick_done = time.monotonic()
+            poll_ms = (polled - started) * 1000.0
+            total_ms = (tick_done - started) * 1000.0
+            # Skip idle iterations (the poll just waited out its tick): only a
+            # poll that returned on traffic can hide a control-plane stall.
+            if total_ms >= _LWD_ITER_LOG_MS and poll_ms < _LWD_IO_POLL_TICK_MS * 0.9:
+                logger.info(
+                    "[LWD][perf][ctrl] io_iter iter_ms=%.1f poll_ms=%.1f "
+                    "inbound_ms=%.1f outbound_ms=%.1f pending_ms=%.1f tick_ms=%.1f",
+                    total_ms,
+                    poll_ms,
+                    (inbound_done - polled) * 1000.0,
+                    (outbound_done - inbound_done) * 1000.0,
+                    (pending_done - outbound_done) * 1000.0,
+                    (tick_done - pending_done) * 1000.0,
+                )
 
     def _drain_inbound(self, transport: LwdControlTransport) -> None:
         for frame in transport.recv_all():
@@ -447,7 +481,16 @@ class LwdControlPlane(ABC):
             )
             return
         assert self._listener is not None
+        started = time.monotonic()
         self._listener.on_message(peer, payload)
+        dispatch_ms = (time.monotonic() - started) * 1000.0
+        if dispatch_ms >= _LWD_PERF_LOG_MS:
+            logger.info(
+                "[LWD][perf][ctrl] inbound dispatch_ms=%.1f size=%d peer=%s",
+                dispatch_ms,
+                len(payload),
+                peer,
+            )
 
     def _drain_outbound(
         self, transport: LwdControlTransport, outbound: zmq.Socket
@@ -467,7 +510,10 @@ class LwdControlPlane(ABC):
             except zmq.Again:
                 break
             peer = lwd_decode_peer(peer_frame)
-            self._held.setdefault(peer, deque()).append(payload)
+            stamps = self._outbound_stamps
+            self._held.setdefault(peer, deque()).append(
+                (payload, stamps.popleft() if stamps else None)
+            )
 
         # Retry only each FIFO's head, preserving per-peer ordering while
         # allowing every other peer to make progress.
@@ -475,8 +521,20 @@ class LwdControlPlane(ABC):
             if not queue:
                 self._release_held(peer)
                 continue
-            if self._deliver(transport, peer, queue[0]):
+            payload, queued_at = queue[0]
+            if self._deliver(transport, peer, payload):
                 queue.popleft()
+                if queued_at is not None:
+                    wait_ms = (time.monotonic() - queued_at) * 1000.0
+                    if wait_ms >= _LWD_PERF_LOG_MS:
+                        logger.info(
+                            "[LWD][perf][ctrl] outbound wait_ms=%.1f size=%d "
+                            "held=%d peer=%s",
+                            wait_ms,
+                            len(payload),
+                            len(queue),
+                            peer,
+                        )
                 if not queue:
                     self._release_held(peer)
             else:
