@@ -373,7 +373,7 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
             headers=headers,
             data=body,
         ) as upstream:
-            if request.path == _PROBE_PATH and upstream.status == 200:
+            if request.path.endswith(_PROBE_PATH) and upstream.status == 200:
                 return await _direct_reply(request, upstream, state, body_matches)
             return await _stream_reply(request, upstream, state, body_matches)
     except ConnectionResetError:
@@ -414,7 +414,10 @@ def main() -> None:
         "--listen", default="127.0.0.1:8960", help="host:port to serve on"
     )
     parser.add_argument(
-        "--upstream", required=True, help="real cloud control or gateway URL"
+        "--upstream",
+        required=True,
+        help="scheme://host:port of the real gateway or cloud control server; "
+        "request paths are forwarded as-is",
     )
     parser.add_argument(
         "--hit-tokens", type=int, help="probe hit to force (settable via /control)"
