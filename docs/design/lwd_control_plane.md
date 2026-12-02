@@ -142,6 +142,8 @@ flowchart LR
 
 - The IO thread is the only thread that touches the TCP socket.
 - The outbound queue is bounded by an inproc PUSH with a high-water mark. The IO side uses `RCVHWM=1`, because an inproc pipe holds `SNDHWM + RCVHWM` messages.
+- Each iteration polls (100 ms tick), then flushes the outbound queue before dispatching inbound frames: dispatch wakes the engine, whose Python then competes with the IO thread for the GIL one zmq call at a time, so a burst queued during the poll goes on the wire first (cloud `outbound_ms` P95 was 43 ms with the inbound-first order under load).
+- Every inproc frame carries its own enqueue time. `[LWD][perf][ctrl] outbound` reports, for each payload that waited ≥ 2 ms, `wait_ms` (enqueue → sent) split into `pickup_ms` (enqueue → IO thread read the frame: the IO thread was polling or busy in an earlier phase) and `deliver_ms` (read → sent: wait behind the peer FIFO or a held link).
 
 ### Backpressure
 

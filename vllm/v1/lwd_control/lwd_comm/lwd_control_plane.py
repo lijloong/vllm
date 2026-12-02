@@ -14,6 +14,7 @@ drops payloads to an edge whose connection is gone, with an error log, and the
 plane never stops the engine on its own.
 """
 
+import struct
 import threading
 import time
 import uuid
@@ -218,13 +219,9 @@ class LwdControlSender:
         outbound_path: str,
         send_queue_max: int,
         registered_peers: _LwdRegisteredPeers,
-        stamps: deque[float],
     ) -> None:
         self._registered_peers = registered_peers
         self._owner_thread = threading.get_ident()
-        # Single producer (this thread) / single consumer (the IO thread) FIFO
-        # of enqueue times, in the same order as the inproc pipe delivers.
-        self._stamps = stamps
         sock = ctx.socket(zmq.PUSH)
         sock.setsockopt(zmq.SNDHWM, send_queue_max)
         sock.setsockopt(zmq.LINGER, 0)
@@ -252,11 +249,16 @@ class LwdControlSender:
             raise LwdPeerNotRegisteredError(
                 f"[LWD] {peer} has not completed the handshake"
             )
+        # The enqueue time rides in the frame: a side channel would let the
+        # IO thread read the payload before the stamp lands and pair every
+        # later payload with its predecessor's time.
         try:
-            self._socket.send_multipart((lwd_encode_peer(peer), payload), zmq.NOBLOCK)
+            self._socket.send_multipart(
+                (lwd_encode_peer(peer), struct.pack("!d", time.monotonic()), payload),
+                zmq.NOBLOCK,
+            )
         except zmq.Again:
             return False
-        self._stamps.append(time.monotonic())
         return True
 
     def close(self) -> None:
@@ -303,11 +305,10 @@ class LwdControlPlane(ABC):
         # FIFO applies backpressure through the shared inproc socket rather
         # than dropping an already-accepted payload; inbound IO stays live.
         self._num_dropped: dict[LwdPeer, int] = {}
-        self._held: dict[LwdPeer, deque[tuple[bytes, float | None]]] = {}
+        # (payload, enqueue time, IO-thread read time): the FIFO keeps the
+        # enqueue time so a held payload reports the whole wait at delivery.
+        self._held: dict[LwdPeer, deque[tuple[bytes, float, float]]] = {}
         self._held_since: dict[LwdPeer, float] = {}
-        # Enqueue times of payloads the sender queued, consumed in order by
-        # _drain_outbound to measure engine-thread -> wire latency.
-        self._outbound_stamps: deque[float] = deque()
 
     def start(self, listener: LwdControlListener) -> LwdControlSender:
         """Open the link on a new IO thread and return the outbound handle.
@@ -343,7 +344,6 @@ class LwdControlPlane(ABC):
             _LWD_OUTBOUND_PATH,
             self.spec.config.send_queue_max,
             self._registered_peers,
-            self._outbound_stamps,
         )
         return self._sender
 
@@ -513,13 +513,12 @@ class LwdControlPlane(ABC):
             ):
                 break
             try:
-                peer_frame, payload = outbound.recv_multipart(zmq.NOBLOCK)
+                peer_frame, stamp, payload = outbound.recv_multipart(zmq.NOBLOCK)
             except zmq.Again:
                 break
             peer = lwd_decode_peer(peer_frame)
-            stamps = self._outbound_stamps
             self._held.setdefault(peer, deque()).append(
-                (payload, stamps.popleft() if stamps else None)
+                (payload, struct.unpack("!d", stamp)[0], time.monotonic())
             )
 
         # Empty each peer FIFO in order. A full link keeps that peer's
@@ -528,25 +527,41 @@ class LwdControlPlane(ABC):
         # queued, or a burst waits one poll tick per message.
         for peer, queue in list(self._held.items()):
             while queue:
-                payload, queued_at = queue[0]
+                payload, queued_at, pulled_at = queue[0]
                 if not self._deliver(transport, peer, payload):
                     self._note_held(peer)
                     break
                 queue.popleft()
-                if queued_at is not None:
-                    wait_ms = (time.monotonic() - queued_at) * 1000.0
-                    if wait_ms >= _LWD_PERF_LOG_MS:
-                        logger.info(
-                            "[LWD][perf][ctrl][%s] outbound wait_ms=%.1f size=%d "
-                            "held=%d peer=%s",
-                            self._ROLE,
-                            wait_ms,
-                            len(payload),
-                            len(queue),
-                            peer,
-                        )
+                self._log_outbound_wait(peer, payload, len(queue), queued_at, pulled_at)
             if not queue:
                 self._release_held(peer)
+
+    def _log_outbound_wait(
+        self,
+        peer: LwdPeer,
+        payload: bytes,
+        held: int,
+        queued_at: float,
+        pulled_at: float,
+    ) -> None:
+        """Split engine-thread -> wire latency at this thread's read of the
+        frame: pickup_ms is the queue wait (this thread polling or busy in an
+        earlier phase), deliver_ms the wait behind the peer FIFO or a held link."""
+        now = time.monotonic()
+        wait_ms = (now - queued_at) * 1000.0
+        if wait_ms < _LWD_PERF_LOG_MS:
+            return
+        logger.info(
+            "[LWD][perf][ctrl][%s] outbound wait_ms=%.1f size=%d held=%d peer=%s "
+            "pickup_ms=%.1f deliver_ms=%.1f",
+            self._ROLE,
+            wait_ms,
+            len(payload),
+            held,
+            peer,
+            (pulled_at - queued_at) * 1000.0,
+            (now - pulled_at) * 1000.0,
+        )
 
     def _note_held(self, peer: LwdPeer) -> None:
         if peer not in self._held_since:
