@@ -176,6 +176,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_hint_mqs = {
             connection: create_hint_mq(connection) for connection in connections
         }
+        # Range hints are handed to a posting thread: the hint MQ enqueue
+        # blocks while the comm thread is busy, and neither the control-plane
+        # IO thread nor the engine thread may wait behind it.
+        self._lwd_hint_post_queue: queue.SimpleQueue[dict[str, Any] | None] = (
+            queue.SimpleQueue()
+        )
+        self._lwd_hint_post_stop = threading.Event()
         super().__init__(*args, lwd_dp_size=lwd_dp_size, **kwargs)
         # The cloud endpoint worker created its done-report MQ during
         # init_device; now that the executor is up, fetch its handle over
@@ -315,6 +322,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             prefix_replay_tokens=getattr(self.scheduler, "prefix_replay_tokens", 0),
         )
         self._lwd_register_recv_hint()
+        threading.Thread(
+            target=self._lwd_hint_poster_loop,
+            name="lwd-hint-poster",
+            daemon=True,
+        ).start()
         # Business messages are handed to the engine input queue. Request,
         # reservation, routing and coordinator state therefore have one owner:
         # the engine thread, same as the native scheduler and KV manager.
@@ -1001,11 +1013,23 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request_ids: list[str],
         prompt_lens: list[int],
     ) -> None:
-        """Send one validated early-recv hint to its connection's comm thread."""
-        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
-            make_recv_hint,
-            post_irecv_hint,
+        """Hand one early-recv hint to the posting thread."""
+        self._lwd_hint_post_queue.put(
+            self._lwd_build_recv_hint(
+                connection_id, seqno, items, request_ids, prompt_lens
+            )
         )
+
+    def _lwd_build_recv_hint(
+        self,
+        connection_id: LwdConnectionId,
+        seqno: int,
+        items: list[LwdRangeItem],
+        request_ids: list[str],
+        prompt_lens: list[int],
+    ) -> dict[str, Any]:
+        """Build one UP hint with the complete per-request chunk geometry."""
+        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import make_recv_hint
 
         num_tokens = sum(item.num_tokens for item in items)
         lwd_logger.info(
@@ -1023,14 +1047,34 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         }
         if any(item.is_refill for item in items):
             hint_fields["refills"] = [item.is_refill for item in items]
-        post_irecv_hint(
-            make_recv_hint(
-                seqno,
-                num_tokens,
-                connection_id=connection_id,
-                **hint_fields,
-            )
+        return make_recv_hint(
+            seqno, num_tokens, connection_id=connection_id, **hint_fields
         )
+
+    def _lwd_hint_poster_loop(self) -> None:
+        """Post range hints off the IO and engine threads. The hint MQ enqueue
+        is blocking by design (a lost hint stalls its connection), and the
+        comm thread can hold the ring for tens of ms while it allocates a
+        slot; on the IO thread that wait pushed every C2E and inbound frame
+        of the DP rank behind it (dispatch P50 24 ms, max 64 ms per stall).
+
+        A post failure fails the engine, as it did when the engine thread
+        posted inline; `None` ends the loop at shutdown.
+        """
+        from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import post_irecv_hint
+
+        while True:
+            hint = self._lwd_hint_post_queue.get()
+            if hint is None:
+                return
+            try:
+                post_irecv_hint(hint)
+            except Exception as e:
+                if self._lwd_hint_post_stop.is_set():
+                    return
+                lwd_logger.exception("[LWD][pre-recv] posting a range hint failed")
+                self._lwd_fail(f"posting a range hint: {e!r}")
+                return
 
     def _lwd_handle_request_notify(self, notify: LwdRequestNotify) -> None:
         request_id = notify.request_id
@@ -1109,6 +1153,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
 
     def shutdown(self) -> None:
         self._lwd_heartbeat_stop.set()
+        self._lwd_hint_post_stop.set()
+        self._lwd_hint_post_queue.put(None)
         super().shutdown()
 
     def _lwd_build_request(self, req_notify: LwdRequestNotify) -> Request:
