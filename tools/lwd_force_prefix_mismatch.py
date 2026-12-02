@@ -141,6 +141,9 @@ class _SseSplitter:
             self._pending = self._pending[end + 1 :]
             if line in ("\n", "\r\n"):
                 if self._lines:
+                    # Keep the blank line: it terminates the event, and the
+                    # forwarded text must stay byte-identical when untouched.
+                    self._lines.append(line)
                     events.append(self._take())
                 continue
             self._lines.append(line)
@@ -373,17 +376,30 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
     body = await request.read()
     body_matches = state.body_matches(body)
     headers = _forward_headers(request.headers) | {"Accept-Encoding": "identity"}
+    forwarded_to = state.upstream_url(request.path_qs)
     try:
         async with state.session.request(
             request.method,
-            state.upstream_url(request.path_qs),
+            forwarded_to,
             headers=headers,
             data=body,
         ) as upstream:
+            logger.info(
+                "%s %s -> %s %s",
+                request.method,
+                request.path_qs,
+                upstream.status,
+                forwarded_to,
+            )
             if request.path.endswith(_PROBE_PATH) and upstream.status == 200:
                 return await _direct_reply(request, upstream, state, body_matches)
             return await _stream_reply(request, upstream, state, body_matches)
     except ConnectionResetError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.error(
+            "%s %s -> %s: %s", request.method, request.path_qs, forwarded_to, exc
+        )
         raise
 
 

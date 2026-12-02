@@ -286,12 +286,15 @@ def _trim_to_tokens(text: str, encode, target: int) -> tuple[str, int]:
 
 
 def _tokenizer_encode(name: str):
+    import contextlib
+    import io
     import warnings
 
     warnings.simplefilter("ignore", FutureWarning)
-    from transformers import AutoTokenizer
+    with contextlib.redirect_stderr(io.StringIO()):  # triton deprecation noise
+        from transformers import AutoTokenizer
 
-    tokenizer = AutoTokenizer.from_pretrained(name)
+        tokenizer = AutoTokenizer.from_pretrained(name)
 
     def encode(text: str) -> list[int]:
         return tokenizer.encode(text)
@@ -340,6 +343,8 @@ async def _stream(
     request_id, first_token_at = "", 0.0
     content: list[str] = []
     reasoning: list[str] = []
+    raw_events: list[str] = []
+    finish_reason = None
     async with session.post(url, json=payload) as response:
         if response.status != 200:
             raise RuntimeError(f"HTTP {response.status}: {await response.text()}")
@@ -348,21 +353,30 @@ async def _stream(
             if not line.startswith("data:"):
                 continue
             data = line[5:].strip()
+            raw_events.append(data)
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
             if chunk.get("error"):
                 raise RuntimeError(f"stream error: {chunk['error']}")
             request_id = request_id or chunk.get("id", "")
-            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            choice = (chunk.get("choices") or [{}])[0]
+            finish_reason = choice.get("finish_reason") or finish_reason
+            delta = choice.get("delta") or {}
             for target, key in ((content, "content"), (reasoning, "reasoning_content")):
                 piece = delta.get(key)
                 if isinstance(piece, str) and piece:
                     if not content and not reasoning:
                         first_token_at = time.monotonic()
                     target.append(piece)
+    out_path.with_suffix(".sse").write_text("\n".join(raw_events), encoding="utf-8")
     if not content and not reasoning:
-        raise RuntimeError("stream ended without any content or reasoning delta")
+        raise RuntimeError(
+            f"stream ended without any content or reasoning delta "
+            f"(finish_reason={finish_reason!r}, events={len(raw_events)}); "
+            f"raw stream saved to {out_path.with_suffix('.sse')}: "
+            f"{' | '.join(raw_events)[:600]}"
+        )
     text = "".join(content)
     out_path.write_text(text or "".join(reasoning), encoding="utf-8")
     return request_id, (first_token_at - started) * 1000.0, text, "".join(reasoning)
