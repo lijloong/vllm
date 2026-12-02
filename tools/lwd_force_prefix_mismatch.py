@@ -68,14 +68,25 @@ def _forward_headers(headers) -> dict[str, str]:
     }
 
 
-def rewrite_hit(message: dict, hit_tokens: int) -> tuple[int, int]:
-    """Force ``hit_tokens`` on a probe reply; return the previous hit."""
+def rewrite_hit(
+    message: dict, hit_tokens: int, expect_hit: int | None = None
+) -> tuple[int, int]:
+    """Force ``hit_tokens`` on a probe reply; return the previous hit.
+
+    Raises ``ValueError`` when the forced value is not block aligned or the
+    real hit differs from ``expect_hit``; the caller forwards the reply
+    untouched in both cases.
+    """
     block_size = message["block_size"]
     if hit_tokens % block_size:
         raise ValueError(
             f"--hit-tokens {hit_tokens} is not a multiple of block_size {block_size}"
         )
     previous = (message["hit_tokens"], message["hit_blocks"])
+    if expect_hit is not None and previous[0] != expect_hit:
+        raise ValueError(
+            f"real hit_tokens {previous[0]} differs from --expect-hit {expect_hit}"
+        )
     message["hit_tokens"] = hit_tokens
     message["hit_blocks"] = hit_tokens // block_size
     return previous
@@ -184,9 +195,13 @@ class _StartupRewriter:
 
     def _rewrite(self, outer: dict, inner: dict, held: list[str]) -> list[str]:
         try:
-            previous = rewrite_hit(inner, self._state.hit_tokens)
+            previous = rewrite_hit(
+                inner, self._state.hit_tokens, self._state.expect_hit
+            )
         except ValueError as exc:
-            logger.error("%s; forwarding untouched", exc)
+            logger.error(
+                "gateway req=%s: %s; forwarding untouched", inner.get("request_id"), exc
+            )
             return held
         logger.info(
             "gateway req=%s hit_tokens %d -> %d (hit_blocks %d -> %d)%s",
@@ -219,6 +234,7 @@ class _ProxyState:
     match_request_id: str | None
     match_prompt: str | None
     dry_run: bool
+    expect_hit: int | None
     session: ClientSession = field(init=False)
     rewrites: int = 0
 
@@ -247,28 +263,27 @@ async def _direct_reply(
         message = None
     if isinstance(message, dict) and message.get("type") == _PROBE_TYPE:
         if state.reply_matches(message.get("request_id"), body_matches):
-            if state.dry_run:
-                logger.info(
-                    "direct req=%s would set hit_tokens to %d [dry-run]",
+            try:
+                previous = rewrite_hit(message, state.hit_tokens, state.expect_hit)
+            except ValueError as exc:
+                logger.error(
+                    "direct req=%s: %s; forwarding untouched",
                     message.get("request_id"),
-                    state.hit_tokens,
+                    exc,
                 )
-            else:
-                try:
-                    previous = rewrite_hit(message, state.hit_tokens)
-                except ValueError as exc:
-                    logger.error("%s; forwarding untouched", exc)
-                    previous = None
-                if previous is not None:
+                previous = None
+            if previous is not None:
+                logger.info(
+                    "direct req=%s hit_tokens %d -> %d (hit_blocks %d -> %d)%s",
+                    message.get("request_id"),
+                    previous[0],
+                    message["hit_tokens"],
+                    previous[1],
+                    message["hit_blocks"],
+                    " [dry-run]" if state.dry_run else "",
+                )
+                if not state.dry_run:
                     state.rewrites += 1
-                    logger.info(
-                        "direct req=%s hit_tokens %d -> %d (hit_blocks %d -> %d)",
-                        message.get("request_id"),
-                        previous[0],
-                        message["hit_tokens"],
-                        previous[1],
-                        message["hit_blocks"],
-                    )
                     raw = json.dumps(message, separators=(",", ":")).encode()
         elif state.match_request_id is not None:
             logger.debug("direct req=%s skipped", message.get("request_id"))
@@ -364,6 +379,11 @@ def main() -> None:
         help="rewrite the first N matching replies, 0 for every match (default 1)",
     )
     parser.add_argument(
+        "--expect-hit",
+        type=int,
+        help="only rewrite when the real hit equals this value (guards the test setup)",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="log the rewrite without applying it"
     )
     args = parser.parse_args()
@@ -378,6 +398,7 @@ def main() -> None:
         match_request_id=args.match_request_id,
         match_prompt=args.match_prompt_substring,
         dry_run=args.dry_run,
+        expect_hit=args.expect_hit,
     )
     app = web.Application()
     app["state"] = state
@@ -385,10 +406,11 @@ def main() -> None:
     app.router.add_get("/health", _health)
     app.router.add_route("*", "/{tail:.*}", _proxy)
     logger.info(
-        "listening on %s -> %s, hit_tokens=%d max_rewrites=%d dry_run=%s",
+        "listening on %s -> %s, hit_tokens=%d expect_hit=%s max_rewrites=%d dry_run=%s",
         args.listen,
         args.upstream,
         args.hit_tokens,
+        args.expect_hit,
         args.max_rewrites,
         args.dry_run,
     )
