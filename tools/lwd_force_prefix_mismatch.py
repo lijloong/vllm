@@ -47,6 +47,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -262,7 +263,13 @@ class _ProxyState:
     rewrites: int = 0
 
     def upstream_url(self, path_qs: str) -> str:
-        return f"{self.upstream.rstrip('/')}{path_qs}"
+        base = self.upstream.rstrip("/")
+        if urlsplit(base).path:
+            # A complete endpoint URL: forward every request there, keeping
+            # only the incoming query instead of appending the path again.
+            query = urlsplit(path_qs).query
+            return f"{base}?{query}" if query else base
+        return base + path_qs
 
     def settings(self) -> dict[str, object]:
         return {name: getattr(self, name) for name in _CONTROL_TYPES}
@@ -416,8 +423,8 @@ def main() -> None:
     parser.add_argument(
         "--upstream",
         required=True,
-        help="scheme://host:port of the real gateway or cloud control server; "
-        "request paths are forwarded as-is",
+        help="scheme://host:port of the real gateway or cloud control server "
+        "(request paths are forwarded as-is), or its complete endpoint URL",
     )
     parser.add_argument(
         "--hit-tokens", type=int, help="probe hit to force (settable via /control)"
