@@ -36,6 +36,7 @@ import argparse
 import asyncio
 import json
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -271,8 +272,8 @@ def _words(rng: random.Random, count: int) -> list[str]:
     return words[:count]
 
 
-def _shared_prefix(case: str) -> list[str]:
-    return _words(random.Random(_CASE_SEEDS[case]), _SHARED_WORDS)
+def _shared_prefix(case: str, salt: int = 0) -> list[str]:
+    return _words(random.Random(_CASE_SEEDS[case] + 1000 * salt), _SHARED_WORDS)
 
 
 def _trim_to_tokens(text: str, encode, target: int) -> tuple[str, int]:
@@ -285,6 +286,9 @@ def _trim_to_tokens(text: str, encode, target: int) -> tuple[str, int]:
 
 
 def _tokenizer_encode(name: str):
+    import warnings
+
+    warnings.simplefilter("ignore", FutureWarning)
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(name)
@@ -295,9 +299,11 @@ def _tokenizer_encode(name: str):
     return encode
 
 
-def build_prompt(case: str, role: str, encode=None) -> tuple[str, dict[str, int]]:
+def build_prompt(
+    case: str, role: str, encode=None, salt: int = 0
+) -> tuple[str, dict[str, int]]:
     """Return the prompt and the token counts that matter for the case."""
-    words = _shared_prefix(case)
+    words = _shared_prefix(case, salt)
     stats: dict[str, int] = {}
     if role == "head":
         head = words[:_HEAD_WORDS]
@@ -323,10 +329,17 @@ def build_prompt(case: str, role: str, encode=None) -> tuple[str, dict[str, int]
 
 async def _stream(
     session: ClientSession, url: str, payload: dict, out_path: Path
-) -> tuple[str, float, int, str]:
-    """Send one streaming chat request; return (id, ttft_ms, tokens, text)."""
+) -> tuple[str, float, str, str]:
+    """Send one streaming chat request.
+
+    Returns (request id, ttft_ms, content text, reasoning text). Thinking
+    models may spend the whole budget in ``reasoning_content``, so both are
+    collected; a stream that carries neither is an error, not an empty answer.
+    """
     started = time.monotonic()
-    request_id, pieces, first_token_at = "", [], 0.0
+    request_id, first_token_at = "", 0.0
+    content: list[str] = []
+    reasoning: list[str] = []
     async with session.post(url, json=payload) as response:
         if response.status != 200:
             raise RuntimeError(f"HTTP {response.status}: {await response.text()}")
@@ -338,22 +351,26 @@ async def _stream(
             if data == "[DONE]":
                 break
             chunk = json.loads(data)
+            if chunk.get("error"):
+                raise RuntimeError(f"stream error: {chunk['error']}")
             request_id = request_id or chunk.get("id", "")
-            content = ((chunk.get("choices") or [{}])[0].get("delta") or {}).get(
-                "content"
-            )
-            if content:
-                if not pieces:
-                    first_token_at = time.monotonic()
-                pieces.append(content)
-    text = "".join(pieces)
-    out_path.write_text(text, encoding="utf-8")
-    return request_id, (first_token_at - started) * 1000.0, len(pieces), text
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            for target, key in ((content, "content"), (reasoning, "reasoning_content")):
+                piece = delta.get(key)
+                if isinstance(piece, str) and piece:
+                    if not content and not reasoning:
+                        first_token_at = time.monotonic()
+                    target.append(piece)
+    if not content and not reasoning:
+        raise RuntimeError("stream ended without any content or reasoning delta")
+    text = "".join(content)
+    out_path.write_text(text or "".join(reasoning), encoding="utf-8")
+    return request_id, (first_token_at - started) * 1000.0, text, "".join(reasoning)
 
 
 async def _run(args: argparse.Namespace) -> None:
     encode = _tokenizer_encode(args.tokenizer) if args.tokenizer else None
-    prompt, stats = build_prompt(args.case, args.role, encode)
+    prompt, stats = build_prompt(args.case, args.role, encode, args.salt)
     if args.print_prompt:
         print(prompt)
         return
@@ -364,20 +381,28 @@ async def _run(args: argparse.Namespace) -> None:
         "max_tokens": args.max_tokens,
         "stream": True,
     }
+    if args.no_think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     out_path = Path(args.out_dir) / f"{args.role}_{args.case}.txt"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    async with ClientSession(timeout=ClientTimeout(total=1800)) as session:
-        request_id, ttft_ms, tokens, text = await _stream(
-            session,
-            args.edge_url.rstrip("/") + "/v1/chat/completions",
-            payload,
-            out_path,
-        )
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=1800)) as session:
+            request_id, ttft_ms, text, reasoning = await _stream(
+                session,
+                args.edge_url.rstrip("/") + "/v1/chat/completions",
+                payload,
+                out_path,
+            )
+    except RuntimeError as exc:
+        sys.exit(f"error: case={args.case} role={args.role}: {exc}")
     print(
         f"case={args.case} role={args.role} id={request_id} ttft_ms={ttft_ms:.1f} "
-        f"tokens={tokens} {stats} out={out_path}"
+        f"content_chars={len(text)} reasoning_chars={len(reasoning)} "
+        f"{stats} out={out_path}"
     )
     print(f"text: {text}")
+    if reasoning:
+        print(f"reasoning: {reasoning[:200]}{'...' if len(reasoning) > 200 else ''}")
 
 
 def main() -> None:
@@ -389,7 +414,19 @@ def main() -> None:
         "--role", choices=["warm", "head", "reference", "test"], required=True
     )
     parser.add_argument("--tokenizer", help="model path or name used to count tokens")
+    parser.add_argument(
+        "--salt",
+        type=int,
+        default=0,
+        help="pick another shared prefix per case (fresh salt = cold cache)",
+    )
     parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument(
+        "--no-think",
+        action="store_true",
+        help="disable thinking (chat_template_kwargs.enable_thinking=false) so the "
+        "answer lands in content instead of reasoning_content",
+    )
     parser.add_argument(
         "--out-dir", default=".", help="where response texts are written"
     )
