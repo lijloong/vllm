@@ -412,17 +412,20 @@ class LwdControlPlane(ABC):
             poller.register(socket, zmq.POLLIN)
         poller.register(outbound, zmq.POLLIN)
         while not self._stop.is_set():
-            # Drain the inproc queue while peer FIFOs have room. Blocked peers
-            # retain their FIFOs; inbound traffic continues to be processed.
             started = time.monotonic()
             poller.poll(_LWD_IO_POLL_TICK_MS)
             polled = time.monotonic()
+            # Flush the engine's queue before dispatching inbound frames:
+            # dispatch wakes the engine, whose Python then competes with this
+            # thread for the GIL one zmq call at a time, and a burst queued
+            # during the poll would wait behind that (cloud P95 43 ms per
+            # drain under load).
+            self._drain_outbound(transport, outbound)
+            outbound_done = time.monotonic()
             self._drain_inbound(transport)
             if self._stop.is_set():
                 return
             inbound_done = time.monotonic()
-            self._drain_outbound(transport, outbound)
-            outbound_done = time.monotonic()
             self._drain_pending(transport, poller)
             pending_done = time.monotonic()
             self._on_tick(transport, time.monotonic())
@@ -438,9 +441,9 @@ class LwdControlPlane(ABC):
                     self._ROLE,
                     total_ms,
                     poll_ms,
-                    (inbound_done - polled) * 1000.0,
-                    (outbound_done - inbound_done) * 1000.0,
-                    (pending_done - outbound_done) * 1000.0,
+                    (inbound_done - outbound_done) * 1000.0,
+                    (outbound_done - polled) * 1000.0,
+                    (pending_done - inbound_done) * 1000.0,
                     (tick_done - pending_done) * 1000.0,
                 )
 
@@ -497,6 +500,8 @@ class LwdControlPlane(ABC):
     def _drain_outbound(
         self, transport: LwdControlTransport, outbound: zmq.Socket
     ) -> None:
+        # Drain the inproc queue while peer FIFOs have room. Blocked peers
+        # retain their FIFOs; inbound traffic continues to be processed.
         while True:
             # Once any peer FIFO reaches its bound, leave further messages in
             # the inproc PULL socket. This applies backpressure to senders
