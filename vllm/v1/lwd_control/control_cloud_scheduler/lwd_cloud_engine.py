@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, NamedTuple
 
 import msgspec
 import torch
@@ -104,6 +104,15 @@ class _LwdHeartbeatTick:
 _LWD_HEARTBEAT_TICK = _LwdHeartbeatTick()
 
 
+class _LwdRangeHint(NamedTuple):
+    """One hint on its way to the posting thread: the geometry fields the
+    HINT log line needs, and the hint itself."""
+
+    seqno: int
+    num_tokens: int
+    hint: dict[str, Any]
+
+
 def _lwd_log_sent_to_edge(peer: LwdPeer, message: LwdCloudToEdgeMessage) -> None:
     """Full-payload log of one cloud->edge control-plane message once queued
     for the peer; pairs with the edge-side `[edge] c2e received` log. The
@@ -179,7 +188,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         # Range hints are handed to a posting thread: the hint MQ enqueue
         # blocks while the comm thread is busy, and neither the control-plane
         # IO thread nor the engine thread may wait behind it.
-        self._lwd_hint_post_queue: queue.SimpleQueue[dict[str, Any] | None] = (
+        self._lwd_hint_post_queue: queue.SimpleQueue[_LwdRangeHint | None] = (
             queue.SimpleQueue()
         )
         self._lwd_hint_post_stop = threading.Event()
@@ -1015,8 +1024,12 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     ) -> None:
         """Hand one early-recv hint to the posting thread."""
         self._lwd_hint_post_queue.put(
-            self._lwd_build_recv_hint(
-                connection_id, seqno, items, request_ids, prompt_lens
+            _LwdRangeHint(
+                seqno,
+                sum(item.num_tokens for item in items),
+                self._lwd_build_recv_hint(
+                    connection_id, seqno, items, request_ids, prompt_lens
+                ),
             )
         )
 
@@ -1032,12 +1045,6 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import make_recv_hint
 
         num_tokens = sum(item.num_tokens for item in items)
-        lwd_logger.info(
-            "[LWD][pre-recv] HINT seqno=%d num_tokens=%d ts=%.3f",
-            seqno,
-            num_tokens,
-            time.monotonic(),
-        )
         hint_fields: dict[str, Any] = {
             "req_ids": request_ids,
             "rows": [item.num_tokens for item in items],
@@ -1058,17 +1065,27 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         slot; on the IO thread that wait pushed every C2E and inbound frame
         of the DP rank behind it (dispatch P50 24 ms, max 64 ms per stall).
 
+        The HINT log line is written here too: the LWD handler writes
+        synchronously under a lock shared with the engine thread's logging,
+        and a slow write stalled the IO thread for up to 144 ms.
+
         A post failure fails the engine, as it did when the engine thread
         posted inline; `None` ends the loop at shutdown.
         """
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import post_irecv_hint
 
         while True:
-            hint = self._lwd_hint_post_queue.get()
-            if hint is None:
+            entry = self._lwd_hint_post_queue.get()
+            if entry is None:
                 return
+            lwd_logger.info(
+                "[LWD][pre-recv] HINT seqno=%d num_tokens=%d ts=%.3f",
+                entry.seqno,
+                entry.num_tokens,
+                time.monotonic(),
+            )
             try:
-                post_irecv_hint(hint)
+                post_irecv_hint(entry.hint)
             except Exception as e:
                 if self._lwd_hint_post_stop.is_set():
                     return
