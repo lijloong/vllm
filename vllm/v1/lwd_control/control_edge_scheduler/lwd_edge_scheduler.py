@@ -1157,6 +1157,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             num_tokens=len(meta.token_ids[0]),
             is_refill=True,
             prefix_nonce=prefix_nonce,
+            prompt_len=request.num_prompt_tokens,
         )
         account = self._lwd_accounts[connection]
         seqno = account.seqno
@@ -1206,6 +1207,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     num_tokens=num_tokens,
                     has_mrope=req_has_mrope,
                     prefix_nonce=getattr(request, "lwd_prefix_nonce", 0),
+                    prompt_len=request.num_prompt_tokens,
                 )
             )
             req_ids.append(request_id)

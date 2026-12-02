@@ -3,9 +3,12 @@
 
 """Cloud engine cores serving multiple edge connections per DP rank.
 
-Range notifies post extended early-receive hints, request notifies become
-native ADDs with prompt-length and M-RoPE metadata, and abort notifies use the
-native ABORT path. Step metadata is flushed to the edge in post_step.
+Range notifies post extended early-receive hints from the control-plane IO
+thread as they arrive (ranges of legacy edges from the engine's input drain),
+request notifies become native ADDs with prompt-length and M-RoPE metadata,
+and abort notifies use the native ABORT path. Early-recv completions are
+merged by the scheduler's step hook, after the input drain tracked the step's
+ranges. Step metadata is flushed to the edge in post_step.
 
 The LWD seams live in LwdCloudEngineCoreMixin and are orthogonal to the
 engine base: LwdCloudEngineCore (EngineCoreProc) serves one DP rank of a
@@ -69,6 +72,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdEdgeToCloudMessage,
     LwdMessage,
     LwdPrefixReadyNotify,
+    LwdRangeItem,
     LwdRangeNotify,
     LwdRefillNotify,
     LwdRequestNotify,
@@ -231,6 +235,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self._lwd_init_prefix_cache()
         self._lwd_edges: set[LwdPeer] = set()
         self._lwd_ledger = LwdCloudLedger(self.scheduler)
+        # IO thread only: the newest RangeNotify seqno whose hint was posted
+        # on arrival, per connection.
+        self._lwd_posted_range_seqnos: dict[LwdConnectionId, int] = {}
+        self.scheduler.lwd_drain_arrivals = self._lwd_drain_irecv_completions
         self.scheduler.lwd_hash_block_size = self._lwd_hash_block_size
         prefix_hash_block_size = self._lwd_hash_block_size
         coordination = self.lwd_config.coordination
@@ -340,6 +348,13 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
 
     def _lwd_decode(self, payload: bytes) -> LwdMessage:
         return lwd_decode_edge_to_cloud(payload)
+
+    def _lwd_on_peer_up_io_thread(self, peer: LwdPeer) -> None:
+        """IO thread counterpart of `_lwd_handle_peer_registered`: the new
+        incarnation's seqno stream restarts from zero, and a stale posted
+        high-water mark would skip its first range as a duplicate while the
+        engine, seeing prompt_len on the wire, posts nothing for it."""
+        self._lwd_posted_range_seqnos.pop(self._lwd_connection_of(peer), None)
 
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: remember the edge and send it the scheduling
@@ -677,13 +692,11 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         """IO thread: preserve order and hand business messages to the engine."""
         if not isinstance(
             msg,
-            (
-                LwdRangeNotify,
-                LwdRequestNotify,
-                LwdAbortNotify,
-            ),
+            (LwdRangeNotify, LwdRequestNotify, LwdAbortNotify),
         ):
             return False
+        if isinstance(msg, LwdRangeNotify):
+            self._lwd_post_range_hint_on_arrival(peer, msg)
         self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, (peer, msg)))
         return True
 
@@ -921,7 +934,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
     def _lwd_handle_range_notify(
         self, connection_id: LwdConnectionId, notify: LwdRangeNotify
     ) -> None:
-        """Post each new extended hint exactly once, per source connection."""
+        """Track each new RangeNotify seqno once per source connection; post its
+        hint only for legacy edges whose ranges carry no prompt_len (the IO
+        thread posted every other hint on arrival)."""
         latest = self._lwd_ledger.latest_seqnos.get(connection_id, -1)
         if notify.seqno <= latest:
             lwd_logger.info(
@@ -942,6 +957,51 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 "RequestNotify prompt lengths were recorded"
             )
         self._lwd_ledger.track_range(connection_id, notify.seqno, request_ids)
+        if items and all(item.prompt_len > 0 for item in items):
+            return
+        self._lwd_post_recv_hint(
+            connection_id, notify.seqno, items, request_ids, prompt_lens
+        )
+
+    def _lwd_post_range_hint_on_arrival(
+        self, peer: LwdPeer, notify: LwdRangeNotify
+    ) -> None:
+        """IO thread: post the early receive as the range arrives, so the data
+        is in flight before the engine's next step. Posting it from the
+        engine's input drain left the rows landing one step after the request
+        became trackable, costing every new request a full step of TTFT.
+
+        Ranges without prompt_len come from legacy edges and are left to
+        `_lwd_handle_range_notify`; a failed connection gets no receive.
+        """
+        connection_id = self._lwd_connection_of(peer)
+        items = notify.items
+        if (
+            not items
+            or any(item.prompt_len <= 0 for item in items)
+            or connection_id in self._lwd_ledger.failed_connections
+        ):
+            return
+        if notify.seqno <= self._lwd_posted_range_seqnos.get(connection_id, -1):
+            return
+        self._lwd_posted_range_seqnos[connection_id] = notify.seqno
+        self._lwd_post_recv_hint(
+            connection_id,
+            notify.seqno,
+            items,
+            [wrap_req_id(peer.instance_id, item.request_id) for item in items],
+            [item.prompt_len for item in items],
+        )
+
+    def _lwd_post_recv_hint(
+        self,
+        connection_id: LwdConnectionId,
+        seqno: int,
+        items: list[LwdRangeItem],
+        request_ids: list[str],
+        prompt_lens: list[int],
+    ) -> None:
+        """Send one validated early-recv hint to its connection's comm thread."""
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import (
             make_recv_hint,
             post_irecv_hint,
@@ -950,7 +1010,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         num_tokens = sum(item.num_tokens for item in items)
         lwd_logger.info(
             "[LWD][pre-recv] HINT seqno=%d num_tokens=%d ts=%.3f",
-            notify.seqno,
+            seqno,
             num_tokens,
             time.monotonic(),
         )
@@ -965,7 +1025,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             hint_fields["refills"] = [item.is_refill for item in items]
         post_irecv_hint(
             make_recv_hint(
-                notify.seqno,
+                seqno,
                 num_tokens,
                 connection_id=connection_id,
                 **hint_fields,
@@ -1197,10 +1257,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         return super().has_work()
 
     def step_with_batch_queue(self):
-        """Drain the early-recv watermark at the head of the step (done
-        MQ -> gate readiness predicate); the rest is native."""
+        """The scheduler's step hook merges arrivals after the input drain
+        has tracked this step's ranges; the rest is native."""
         self._lwd_poll_coordination()
-        self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step_with_batch_queue()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)
@@ -1251,10 +1310,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         )
 
     def step(self):
-        """Same for the synchronous step path: drain the watermark at
-        the head of the step, the rest is native."""
+        """Same for the synchronous step path; the scheduler's step hook
+        merges arrivals after the input drain, the rest is native."""
         self._lwd_poll_coordination()
-        self._lwd_drain_irecv_completions()
         engine_core_outputs, model_executed = super().step()
         self._lwd_publish_finished_usage(engine_core_outputs)
         self._lwd_retire_finished_outputs(engine_core_outputs)

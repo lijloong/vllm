@@ -100,10 +100,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self.lwd_finished_records: dict[str, tuple[int, int | None, int]] = {}
         self.lwd_hash_block_size = 0
         self.lwd_prefix_hits: dict[str, int] = {}
-        # Wired by the cloud engine during assembly (prefix-cache init):
-        # reservation table + refill notify sender, or None with caching off.
+        # Wired by the cloud engine during assembly: merges early-recv
+        # completions right before windows are collected (prefix-cache init
+        # also wires the reservation table + refill notify sender here).
         self.lwd_prefix_reservations: LwdPrefixReservations | None = None
         self.lwd_refill_sender: Callable[[str, int, int, int], None] | None = None
+        self.lwd_drain_arrivals: Callable[[], None] | None = None
         lwd_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
 
     def has_requests(self) -> bool:
@@ -111,6 +113,14 @@ class LwdCloudScheduler(LwdBaseScheduler):
         return bool(self._lwd_abort_pending) or super().has_requests()
 
     def _lwd_schedule_step(self) -> SchedulerOutput:
+        # The IO thread posts receives on arrival, so a completion can be
+        # waiting for a seqno the input drain tracked only moments ago:
+        # merge arrivals here, after that drain and before any window is
+        # collected, or the rows would surface one step late (or, before the
+        # seqno is tracked, be dropped by _lwd_note_arrived).
+        drain_arrivals = getattr(self, "lwd_drain_arrivals", None)
+        if drain_arrivals is not None:
+            drain_arrivals()
         decode_ids = self._lwd_collect_decode_requests()
         decode_exact = self._lwd_compute_decode_consumption(decode_ids)
         room = self.max_num_scheduled_tokens - decode_exact

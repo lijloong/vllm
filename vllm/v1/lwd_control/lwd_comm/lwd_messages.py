@@ -43,6 +43,10 @@ class LwdRangeItem(msgspec.Struct, gc=False):  # type: ignore[call-arg]
     """Out-of-band embedding refill after cloud preemption."""
     prefix_nonce: int = 0
     """Generation of the request that owns this chunk."""
+    prompt_len: int = 0
+    """Prompt length of the owning request, so the cloud IO thread can post
+    the early receive the moment this range arrives. Zero on legacy edges;
+    the cloud engine then posts from its ledger once it tracks the range."""
 
 
 class LwdRangeNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
