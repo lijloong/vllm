@@ -27,6 +27,16 @@ for gateway) and run, for example::
 
 ``--hit-tokens`` must be a multiple of the reply's ``block_size`` so the edge's
 ``hit_tokens == hit_blocks * block_size`` check still passes.
+
+The proxy can stay in the path permanently: every rewrite setting can be
+changed at runtime without restarting it or the edge, so the edge
+configuration is touched once::
+
+    curl http://127.0.0.1:8960/control
+    curl -X POST http://127.0.0.1:8960/control \\
+        -d '{"enabled": false}'                      # plain forwarding
+    curl -X POST http://127.0.0.1:8960/control \\
+        -d '{"hit_tokens": 1792, "expect_hit": 0, "rewrites": 0}'
 """
 
 from __future__ import annotations
@@ -226,27 +236,55 @@ class _StartupRewriter:
         return held
 
 
+_CONTROL_TYPES = {
+    "enabled": (bool,),
+    "hit_tokens": (int, type(None)),
+    "expect_hit": (int, type(None)),
+    "match_prompt": (str, type(None)),
+    "match_request_id": (str, type(None)),
+    "max_rewrites": (int,),
+    "dry_run": (bool,),
+    "rewrites": (int,),
+}
+
+
 @dataclass
 class _ProxyState:
     upstream: str
-    hit_tokens: int
+    hit_tokens: int | None
     max_rewrites: int
     match_request_id: str | None
     match_prompt: str | None
     dry_run: bool
     expect_hit: int | None
+    enabled: bool
     session: ClientSession = field(init=False)
     rewrites: int = 0
 
     def upstream_url(self, path_qs: str) -> str:
         return f"{self.upstream.rstrip('/')}{path_qs}"
 
+    def settings(self) -> dict[str, object]:
+        return {name: getattr(self, name) for name in _CONTROL_TYPES}
+
+    def update(self, changes: dict[str, object]) -> None:
+        for name, value in changes.items():
+            types = _CONTROL_TYPES.get(name)
+            if types is None or not any(type(value) is t for t in types):
+                raise ValueError(f"invalid control field {name}={value!r}")
+
+        for name, value in changes.items():
+            setattr(self, name, value)
+
     def body_matches(self, body: bytes) -> bool:
         return self.match_prompt is None or self.match_prompt.encode() in body
 
     def reply_matches(self, request_id: object, body_matches: bool) -> bool:
-        if not body_matches or (
-            self.max_rewrites and self.rewrites >= self.max_rewrites
+        if (
+            not self.enabled
+            or self.hit_tokens is None
+            or not body_matches
+            or (self.max_rewrites and self.rewrites >= self.max_rewrites)
         ):
             return False
         return self.match_request_id is None or request_id == self.match_request_id
@@ -347,6 +385,22 @@ async def _health(request: web.Request) -> web.Response:
     return web.json_response({"status": "ok", "rewrites": state.rewrites})
 
 
+async def _control(request: web.Request) -> web.Response:
+    """Read (GET) or change (POST JSON) the rewrite settings at runtime."""
+    state: _ProxyState = request.app["state"]
+    if request.method == "GET":
+        return web.json_response(state.settings())
+    try:
+        changes = await request.json()
+        if not isinstance(changes, dict):
+            raise ValueError("control body must be a JSON object")
+        state.update(changes)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    logger.info("control updated: %s", state.settings())
+    return web.json_response(state.settings())
+
+
 async def _session_ctx(app: web.Application) -> AsyncIterator[None]:
     state: _ProxyState = app["state"]
     state.session = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10.0))
@@ -363,7 +417,7 @@ def main() -> None:
         "--upstream", required=True, help="real cloud control or gateway URL"
     )
     parser.add_argument(
-        "--hit-tokens", type=int, required=True, help="probe hit to force"
+        "--hit-tokens", type=int, help="probe hit to force (settable via /control)"
     )
     parser.add_argument(
         "--match-request-id", help="only rewrite the reply of this request id"
@@ -399,14 +453,17 @@ def main() -> None:
         match_prompt=args.match_prompt_substring,
         dry_run=args.dry_run,
         expect_hit=args.expect_hit,
+        enabled=True,
     )
     app = web.Application()
     app["state"] = state
     app.cleanup_ctx.append(_session_ctx)
     app.router.add_get("/health", _health)
+    app.router.add_get("/control", _control)
+    app.router.add_post("/control", _control)
     app.router.add_route("*", "/{tail:.*}", _proxy)
     logger.info(
-        "listening on %s -> %s, hit_tokens=%d expect_hit=%s max_rewrites=%d dry_run=%s",
+        "listening on %s -> %s, hit_tokens=%s expect_hit=%s max_rewrites=%d dry_run=%s",
         args.listen,
         args.upstream,
         args.hit_tokens,
