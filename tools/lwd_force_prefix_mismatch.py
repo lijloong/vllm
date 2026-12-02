@@ -23,10 +23,13 @@ for gateway) and run, for example::
 
     python tools/lwd_force_prefix_mismatch.py \\
         --listen 127.0.0.1:8960 --upstream http://127.0.0.1:8000 \\
-        --hit-tokens 896 --match-prompt-substring MISMATCH-MARKER-7f3a
+        --hit-tokens 896
 
 ``--hit-tokens`` must be a multiple of the reply's ``block_size`` so the edge's
-``hit_tokens == hit_blocks * block_size`` check still passes.
+``hit_tokens == hit_blocks * block_size`` check still passes. Requests carry
+only block hashes, never prompt text, so the proxy cannot select requests by
+content: switch the settings right before the request that should be rewritten
+(an idle, sequential run makes that exact) or use ``--match-request-id``.
 
 The proxy can stay in the path permanently: every rewrite setting can be
 changed at runtime without restarting it or the edge, so the edge
@@ -244,7 +247,6 @@ _CONTROL_TYPES = {
     "enabled": (bool,),
     "hit_tokens": (int, type(None)),
     "expect_hit": (int, type(None)),
-    "match_prompt": (str, type(None)),
     "match_request_id": (str, type(None)),
     "max_rewrites": (int,),
     "dry_run": (bool,),
@@ -258,7 +260,6 @@ class _ProxyState:
     hit_tokens: int | None
     max_rewrites: int
     match_request_id: str | None
-    match_prompt: str | None
     dry_run: bool
     expect_hit: int | None
     enabled: bool
@@ -286,14 +287,10 @@ class _ProxyState:
         for name, value in changes.items():
             setattr(self, name, value)
 
-    def body_matches(self, body: bytes) -> bool:
-        return self.match_prompt is None or self.match_prompt.encode() in body
-
-    def reply_matches(self, request_id: object, body_matches: bool) -> bool:
+    def reply_matches(self, request_id: object) -> bool:
         if (
             not self.enabled
             or self.hit_tokens is None
-            or not body_matches
             or (self.max_rewrites and self.rewrites >= self.max_rewrites)
         ):
             return False
@@ -301,7 +298,7 @@ class _ProxyState:
 
 
 async def _direct_reply(
-    request: web.Request, upstream, state: _ProxyState, body_matches: bool
+    request: web.Request, upstream, state: _ProxyState
 ) -> web.Response:
     raw = await upstream.read()
     headers = _forward_headers(upstream.headers)
@@ -310,7 +307,7 @@ async def _direct_reply(
     except json.JSONDecodeError:
         message = None
     if isinstance(message, dict) and message.get("type") == _PROBE_TYPE:
-        if state.reply_matches(message.get("request_id"), body_matches):
+        if state.reply_matches(message.get("request_id")):
             try:
                 previous = rewrite_hit(message, state.hit_tokens, state.expect_hit)
             except ValueError as exc:
@@ -339,7 +336,7 @@ async def _direct_reply(
 
 
 async def _stream_reply(
-    request: web.Request, upstream, state: _ProxyState, body_matches: bool
+    request: web.Request, upstream, state: _ProxyState
 ) -> web.StreamResponse:
     response = web.StreamResponse(
         status=upstream.status, headers=_forward_headers(upstream.headers)
@@ -351,7 +348,7 @@ async def _stream_reply(
             await response.write(chunk)
         await response.write_eof()
         return response
-    rewriter = _StartupRewriter(state, state.reply_matches(None, body_matches))
+    rewriter = _StartupRewriter(state, state.reply_matches(None))
     splitter = _SseSplitter()
     async for chunk in upstream.content.iter_any():
         for text in _rewrite_events(splitter.feed(chunk), rewriter):
@@ -374,7 +371,6 @@ def _rewrite_events(
 async def _proxy(request: web.Request) -> web.StreamResponse:
     state: _ProxyState = request.app["state"]
     body = await request.read()
-    body_matches = state.body_matches(body)
     headers = _forward_headers(request.headers) | {"Accept-Encoding": "identity"}
     forwarded_to = state.upstream_url(request.path_qs)
     try:
@@ -392,8 +388,8 @@ async def _proxy(request: web.Request) -> web.StreamResponse:
                 forwarded_to,
             )
             if request.path.endswith(_PROBE_PATH) and upstream.status == 200:
-                return await _direct_reply(request, upstream, state, body_matches)
-            return await _stream_reply(request, upstream, state, body_matches)
+                return await _direct_reply(request, upstream, state)
+            return await _stream_reply(request, upstream, state)
     except ConnectionResetError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -449,10 +445,6 @@ def main() -> None:
         "--match-request-id", help="only rewrite the reply of this request id"
     )
     parser.add_argument(
-        "--match-prompt-substring",
-        help="only rewrite requests whose body contains this text (gateway)",
-    )
-    parser.add_argument(
         "--max-rewrites",
         type=int,
         default=1,
@@ -476,7 +468,6 @@ def main() -> None:
         hit_tokens=args.hit_tokens,
         max_rewrites=args.max_rewrites,
         match_request_id=args.match_request_id,
-        match_prompt=args.match_prompt_substring,
         dry_run=args.dry_run,
         expect_hit=args.expect_hit,
         enabled=True,
