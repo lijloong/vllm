@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Force a probe/reserve prefix mismatch to exercise the speculative correction.
+
+The proxy sits between the edge and the cloud control endpoint and rewrites
+the prefix hit in the probe reply to ``--hit-tokens``. The cloud's
+``reserve()`` still computes the real hit H', so an edge that enqueues at the
+probe hit P (``ready_wait=false``) deterministically runs into H' != P:
+
+* ``--hit-tokens`` below the real hit: the edge starts embedding too late and
+  the cloud refills ``[H', P)`` and gates the request until ``refill_done``.
+* ``--hit-tokens`` above the real hit: the edge starts too early and the cloud
+  truncates its reservation to the edge boundary.
+
+Both wire formats are supported. Direct ``POST /v1/lwd/probe`` replies with
+JSON (the edge reads the body, not the headers); gateway ``POST
+/v1/chat/completions`` streams SSE whose first content deltas carry the
+``edge_cloud_probe`` JSON, possibly split across events. Every other byte is
+forwarded untouched.
+
+Point the edge at the proxy (the cloud control URL for direct, ``gateway.url``
+for gateway) and run, for example::
+
+    python tools/lwd_force_prefix_mismatch.py \\
+        --listen 127.0.0.1:8960 --upstream http://127.0.0.1:8000 \\
+        --hit-tokens 896 --match-prompt-substring MISMATCH-MARKER-7f3a
+
+``--hit-tokens`` must be a multiple of the reply's ``block_size`` so the edge's
+``hit_tokens == hit_blocks * block_size`` check still passes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import json
+import logging
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+
+from aiohttp import ClientSession, ClientTimeout, web
+
+logger = logging.getLogger("lwd-force-mismatch")
+
+_HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "content-encoding",
+        "content-length",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+_PROBE_TYPE = "edge_cloud_probe"
+_MAX_STARTUP_CHARS = 64 * 1024
+_PROBE_PATH = "/v1/lwd/probe"
+
+
+def _forward_headers(headers) -> dict[str, str]:
+    return {
+        name: value
+        for name, value in headers.items()
+        if name.lower() not in _HOP_BY_HOP and name.lower() != "host"
+    }
+
+
+def rewrite_hit(message: dict, hit_tokens: int) -> tuple[int, int]:
+    """Force ``hit_tokens`` on a probe reply; return the previous hit."""
+    block_size = message["block_size"]
+    if hit_tokens % block_size:
+        raise ValueError(
+            f"--hit-tokens {hit_tokens} is not a multiple of block_size {block_size}"
+        )
+    previous = (message["hit_tokens"], message["hit_blocks"])
+    message["hit_tokens"] = hit_tokens
+    message["hit_blocks"] = hit_tokens // block_size
+    return previous
+
+
+def _delta_content(chunk: object) -> str | None:
+    if not isinstance(chunk, dict):
+        return None
+    choices = chunk.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    delta = choices[0].get("delta")
+    content = delta.get("content") if isinstance(delta, dict) else None
+    return content if isinstance(content, str) and content else None
+
+
+def _sse_event(chunk: dict) -> str:
+    return (
+        "data: " + json.dumps(chunk, separators=(",", ":"), ensure_ascii=False) + "\n\n"
+    )
+
+
+class _SseSplitter:
+    """Turn an SSE byte stream into complete events: ``(raw text, data payload)``.
+
+    Events without a ``data:`` line yield ``None`` as the payload. The raw text
+    is what gets forwarded when nothing is rewritten.
+    """
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")()
+        self._pending = ""
+        self._lines: list[str] = []
+        self._data: list[str] = []
+
+    def feed(self, chunk: bytes) -> list[tuple[str, str | None]]:
+        self._pending += self._decoder.decode(chunk)
+        events = []
+        while (end := self._pending.find("\n")) >= 0:
+            line = self._pending[: end + 1]
+            self._pending = self._pending[end + 1 :]
+            if line in ("\n", "\r\n"):
+                if self._lines:
+                    events.append(self._take())
+                continue
+            self._lines.append(line)
+            if line.startswith("data:"):
+                self._data.append(line[5:].lstrip(" "))
+        return events
+
+    def close(self) -> list[tuple[str, str | None]]:
+        tail = self._decoder.decode(b"", True) + self._pending
+        self._pending = ""
+        if tail:
+            self._lines.append(tail)
+        return [self._take()] if self._lines else []
+
+    def _take(self) -> tuple[str, str | None]:
+        raw = "".join(self._lines)
+        payload = "\n".join(self._data) if self._data else None
+        self._lines, self._data = [], []
+        return raw, payload
+
+
+class _StartupRewriter:
+    """Rewrite the startup frame of one gateway stream.
+
+    The edge accumulates the ``delta.content`` pieces until they parse as the
+    ``edge_cloud_probe`` JSON, so the frame may span several SSE events. Pieces
+    are held until the JSON is complete; on a rewrite the held pieces are
+    replaced by one event carrying the rewritten frame, otherwise they are
+    forwarded verbatim and in order.
+    """
+
+    def __init__(self, state: _ProxyState, eligible: bool) -> None:
+        self._state = state
+        self._eligible = eligible
+        self._held: list[str] = []
+        self._accumulated = ""
+        self.done = False
+
+    def feed(self, raw: str, payload: str | None) -> list[str]:
+        if self.done or payload is None or payload == "[DONE]":
+            return [raw]
+        try:
+            outer = json.loads(payload)
+        except json.JSONDecodeError:
+            return [raw]
+        content = _delta_content(outer)
+        if content is None or (not self._accumulated and not content.startswith("{")):
+            return [raw]
+        self._held.append(raw)
+        self._accumulated += content
+        if len(self._accumulated) > _MAX_STARTUP_CHARS:
+            return self._flush()
+        try:
+            inner = json.loads(self._accumulated)
+        except json.JSONDecodeError:
+            return []
+        if not (isinstance(inner, dict) and inner.get("type") == _PROBE_TYPE):
+            return self._flush()
+        self.done = True
+        held, self._held = self._held, []
+        self._accumulated = ""
+        return held if not self._eligible else self._rewrite(outer, inner, held)
+
+    def _rewrite(self, outer: dict, inner: dict, held: list[str]) -> list[str]:
+        try:
+            previous = rewrite_hit(inner, self._state.hit_tokens)
+        except ValueError as exc:
+            logger.error("%s; forwarding untouched", exc)
+            return held
+        logger.info(
+            "gateway req=%s hit_tokens %d -> %d (hit_blocks %d -> %d)%s",
+            inner.get("request_id"),
+            previous[0],
+            inner["hit_tokens"],
+            previous[1],
+            inner["hit_blocks"],
+            " [dry-run]" if self._state.dry_run else "",
+        )
+        if self._state.dry_run:
+            return held
+        self._state.rewrites += 1
+        outer["choices"][0]["delta"]["content"] = json.dumps(
+            inner, separators=(",", ":"), ensure_ascii=False
+        )
+        return [_sse_event(outer)]
+
+    def _flush(self) -> list[str]:
+        held, self._held = self._held, []
+        self._accumulated = ""
+        return held
+
+
+@dataclass
+class _ProxyState:
+    upstream: str
+    hit_tokens: int
+    max_rewrites: int
+    match_request_id: str | None
+    match_prompt: str | None
+    dry_run: bool
+    session: ClientSession = field(init=False)
+    rewrites: int = 0
+
+    def upstream_url(self, path_qs: str) -> str:
+        return f"{self.upstream.rstrip('/')}{path_qs}"
+
+    def body_matches(self, body: bytes) -> bool:
+        return self.match_prompt is None or self.match_prompt.encode() in body
+
+    def reply_matches(self, request_id: object, body_matches: bool) -> bool:
+        if not body_matches or (
+            self.max_rewrites and self.rewrites >= self.max_rewrites
+        ):
+            return False
+        return self.match_request_id is None or request_id == self.match_request_id
+
+
+async def _direct_reply(
+    request: web.Request, upstream, state: _ProxyState, body_matches: bool
+) -> web.Response:
+    raw = await upstream.read()
+    headers = _forward_headers(upstream.headers)
+    try:
+        message = json.loads(raw)
+    except json.JSONDecodeError:
+        message = None
+    if isinstance(message, dict) and message.get("type") == _PROBE_TYPE:
+        if state.reply_matches(message.get("request_id"), body_matches):
+            if state.dry_run:
+                logger.info(
+                    "direct req=%s would set hit_tokens to %d [dry-run]",
+                    message.get("request_id"),
+                    state.hit_tokens,
+                )
+            else:
+                try:
+                    previous = rewrite_hit(message, state.hit_tokens)
+                except ValueError as exc:
+                    logger.error("%s; forwarding untouched", exc)
+                    previous = None
+                if previous is not None:
+                    state.rewrites += 1
+                    logger.info(
+                        "direct req=%s hit_tokens %d -> %d (hit_blocks %d -> %d)",
+                        message.get("request_id"),
+                        previous[0],
+                        message["hit_tokens"],
+                        previous[1],
+                        message["hit_blocks"],
+                    )
+                    raw = json.dumps(message, separators=(",", ":")).encode()
+        elif state.match_request_id is not None:
+            logger.debug("direct req=%s skipped", message.get("request_id"))
+    return web.Response(status=upstream.status, body=raw, headers=headers)
+
+
+async def _stream_reply(
+    request: web.Request, upstream, state: _ProxyState, body_matches: bool
+) -> web.StreamResponse:
+    response = web.StreamResponse(
+        status=upstream.status, headers=_forward_headers(upstream.headers)
+    )
+    await response.prepare(request)
+    content_type = upstream.headers.get("Content-Type", "")
+    if "text/event-stream" not in content_type:
+        async for chunk in upstream.content.iter_any():
+            await response.write(chunk)
+        await response.write_eof()
+        return response
+    rewriter = _StartupRewriter(state, state.reply_matches(None, body_matches))
+    splitter = _SseSplitter()
+    async for chunk in upstream.content.iter_any():
+        for text in _rewrite_events(splitter.feed(chunk), rewriter):
+            await response.write(text.encode())
+    for text in _rewrite_events(splitter.close(), rewriter):
+        await response.write(text.encode())
+    await response.write_eof()
+    return response
+
+
+def _rewrite_events(
+    events: list[tuple[str, str | None]], rewriter: _StartupRewriter
+) -> list[str]:
+    texts = []
+    for raw, payload in events:
+        texts.extend(rewriter.feed(raw, payload))
+    return texts
+
+
+async def _proxy(request: web.Request) -> web.StreamResponse:
+    state: _ProxyState = request.app["state"]
+    body = await request.read()
+    body_matches = state.body_matches(body)
+    headers = _forward_headers(request.headers) | {"Accept-Encoding": "identity"}
+    try:
+        async with state.session.request(
+            request.method,
+            state.upstream_url(request.path_qs),
+            headers=headers,
+            data=body,
+        ) as upstream:
+            if request.path == _PROBE_PATH and upstream.status == 200:
+                return await _direct_reply(request, upstream, state, body_matches)
+            return await _stream_reply(request, upstream, state, body_matches)
+    except ConnectionResetError:
+        raise
+
+
+async def _health(request: web.Request) -> web.Response:
+    state: _ProxyState = request.app["state"]
+    return web.json_response({"status": "ok", "rewrites": state.rewrites})
+
+
+async def _session_ctx(app: web.Application) -> AsyncIterator[None]:
+    state: _ProxyState = app["state"]
+    state.session = ClientSession(timeout=ClientTimeout(total=None, sock_connect=10.0))
+    yield
+    await state.session.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--listen", default="127.0.0.1:8960", help="host:port to serve on"
+    )
+    parser.add_argument(
+        "--upstream", required=True, help="real cloud control or gateway URL"
+    )
+    parser.add_argument(
+        "--hit-tokens", type=int, required=True, help="probe hit to force"
+    )
+    parser.add_argument(
+        "--match-request-id", help="only rewrite the reply of this request id"
+    )
+    parser.add_argument(
+        "--match-prompt-substring",
+        help="only rewrite requests whose body contains this text (gateway)",
+    )
+    parser.add_argument(
+        "--max-rewrites",
+        type=int,
+        default=1,
+        help="rewrite the first N matching replies, 0 for every match (default 1)",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="log the rewrite without applying it"
+    )
+    args = parser.parse_args()
+    host, _, port = args.listen.rpartition(":")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    state = _ProxyState(
+        upstream=args.upstream,
+        hit_tokens=args.hit_tokens,
+        max_rewrites=args.max_rewrites,
+        match_request_id=args.match_request_id,
+        match_prompt=args.match_prompt_substring,
+        dry_run=args.dry_run,
+    )
+    app = web.Application()
+    app["state"] = state
+    app.cleanup_ctx.append(_session_ctx)
+    app.router.add_get("/health", _health)
+    app.router.add_route("*", "/{tail:.*}", _proxy)
+    logger.info(
+        "listening on %s -> %s, hit_tokens=%d max_rewrites=%d dry_run=%s",
+        args.listen,
+        args.upstream,
+        args.hit_tokens,
+        args.max_rewrites,
+        args.dry_run,
+    )
+    web.run_app(
+        app, host=host or "0.0.0.0", port=int(port), print=None, access_log=None
+    )
+
+
+if __name__ == "__main__":
+    main()
