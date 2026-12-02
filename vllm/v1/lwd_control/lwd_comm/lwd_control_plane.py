@@ -433,8 +433,9 @@ class LwdControlPlane(ABC):
             # poll that returned on traffic can hide a control-plane stall.
             if total_ms >= _LWD_ITER_LOG_MS and poll_ms < _LWD_IO_POLL_TICK_MS * 0.9:
                 logger.info(
-                    "[LWD][perf][ctrl] io_iter iter_ms=%.1f poll_ms=%.1f "
+                    "[LWD][perf][ctrl][%s] io_iter iter_ms=%.1f poll_ms=%.1f "
                     "inbound_ms=%.1f outbound_ms=%.1f pending_ms=%.1f tick_ms=%.1f",
+                    self._ROLE,
                     total_ms,
                     poll_ms,
                     (inbound_done - polled) * 1000.0,
@@ -486,7 +487,8 @@ class LwdControlPlane(ABC):
         dispatch_ms = (time.monotonic() - started) * 1000.0
         if dispatch_ms >= _LWD_PERF_LOG_MS:
             logger.info(
-                "[LWD][perf][ctrl] inbound dispatch_ms=%.1f size=%d peer=%s",
+                "[LWD][perf][ctrl][%s] inbound dispatch_ms=%.1f size=%d peer=%s",
+                self._ROLE,
                 dispatch_ms,
                 len(payload),
                 peer,
@@ -515,30 +517,31 @@ class LwdControlPlane(ABC):
                 (payload, stamps.popleft() if stamps else None)
             )
 
-        # Retry only each FIFO's head, preserving per-peer ordering while
-        # allowing every other peer to make progress.
+        # Empty each peer FIFO in order. A full link keeps that peer's
+        # remaining payloads for the next iteration and only that peer's:
+        # the loop must never wait for new traffic to flush what is already
+        # queued, or a burst waits one poll tick per message.
         for peer, queue in list(self._held.items()):
-            if not queue:
-                self._release_held(peer)
-                continue
-            payload, queued_at = queue[0]
-            if self._deliver(transport, peer, payload):
+            while queue:
+                payload, queued_at = queue[0]
+                if not self._deliver(transport, peer, payload):
+                    self._note_held(peer)
+                    break
                 queue.popleft()
                 if queued_at is not None:
                     wait_ms = (time.monotonic() - queued_at) * 1000.0
                     if wait_ms >= _LWD_PERF_LOG_MS:
                         logger.info(
-                            "[LWD][perf][ctrl] outbound wait_ms=%.1f size=%d "
+                            "[LWD][perf][ctrl][%s] outbound wait_ms=%.1f size=%d "
                             "held=%d peer=%s",
+                            self._ROLE,
                             wait_ms,
                             len(payload),
                             len(queue),
                             peer,
                         )
-                if not queue:
-                    self._release_held(peer)
-            else:
-                self._note_held(peer)
+            if not queue:
+                self._release_held(peer)
 
     def _note_held(self, peer: LwdPeer) -> None:
         if peer not in self._held_since:
