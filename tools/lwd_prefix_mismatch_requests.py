@@ -5,7 +5,8 @@
 Companion to ``lwd_force_prefix_mismatch.py``. Every case has its own
 deterministic shared prefix (about 2048 tokens, so a warm edge probe reports
 a hit of 1792 at block_size 896) followed by a unique suffix that carries a
-marker the proxy filters on:
+marker the model is asked to echo back, so the reference and test outputs
+have exactly one correct form to compare:
 
     A  truncation   prefix A cached (real hit 1792), proxy forces 896
     B  refill full  prefix B never seen (real hit 0), proxy forces 1792
@@ -322,9 +323,12 @@ def build_prompt(
     else:
         stats["shared_tokens"] = len(words)
     marker = f"MISMATCH-MARKER-{case}"
+    # An answer with exactly one correct form: a near-tie question would let
+    # the numeric difference between cached and recomputed prefill flip the
+    # text and make the reference/test diff meaningless.
     prompt = (
-        f"{prefix} {marker} Based on the records above, what is the most "
-        "frequently mentioned topic? Answer in one short sentence."
+        f"{prefix} {marker} Reply with exactly the marker string that appears "
+        "in the text above, in capital letters and nothing else."
     )
     stats["prompt_tokens"] = len(encode(prompt)) if encode else -1
     return prompt, stats
