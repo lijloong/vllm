@@ -140,7 +140,7 @@ def _drain(manager: LwdEdgeProbeManager, activated: bool = False):
 
 @pytest.mark.parametrize(
     ("prefix_enabled", "expected_probes", "expected_concurrency"),
-    [(True, 2, 2), (False, 1, 1)],
+    [(True, 2, 2), (False, 0, 0)],
 )
 def test_submit_fans_out_only_for_prefix_and_activates_winner(
     prefix_enabled: bool, expected_probes: int, expected_concurrency: int
@@ -152,6 +152,15 @@ def test_submit_fans_out_only_for_prefix_and_activates_winner(
     manager._client = lambda target, _block_size: clients[target]
     try:
         assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        if not prefix_enabled:
+            # Placement-only: the rotation's pick is activated without a probe.
+            activated = _drain(manager, activated=True)
+            assert not calls
+            assert activated.connection_id in manager._targets
+            assert activated.result is None
+            manager.mark_admitted("req", activated.probe_nonce)
+            assert not manager._inflight
+            return
         completion = _drain(manager)
         assert len(calls) == expected_probes
         assert len(completion.candidates) == expected_probes

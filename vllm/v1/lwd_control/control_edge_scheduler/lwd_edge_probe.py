@@ -79,6 +79,9 @@ class _InflightProbe:
     candidate: LwdProbeCandidate | None = None
     drain_task: Any = None
     cancelled: bool = False
+    # Placement-only: no probe preceded the activation, so the activation
+    # outcome is the per-request health signal for the target.
+    probe_skipped: bool = False
 
 
 class LwdEdgeProbeManager:
@@ -253,6 +256,8 @@ class LwdEdgeProbeManager:
         inflight = _InflightProbe(request, nonce, edge_id, media_items)
         self._inflight[request.request_id] = inflight
         placement_only = not self._uses_prefix_hit(request)
+        if placement_only:
+            return self._activate_without_probe(inflight, targets[0])
 
         async def one(target: LwdConnectionId) -> Any:
             session = await runtime.ensure_session()
@@ -320,6 +325,22 @@ class LwdEdgeProbeManager:
         future.add_done_callback(done)
         timer.start()
         return LwdProbeSubmission.SUBMITTED
+
+    def _activate_without_probe(
+        self, inflight: _InflightProbe, target: LwdConnectionId
+    ) -> LwdProbeSubmission:
+        """Placement-only: no prefix hit is consulted, so the rotation's pick
+        is the whole placement decision. The probe would only pre-flight the
+        port the activation is about to use; register usage directly."""
+        inflight.probe_skipped = True
+        completion = LwdProbeCompletion(inflight.request, probe_nonce=inflight.nonce)
+        try:
+            if self.activate(completion, target, None):
+                return LwdProbeSubmission.SUBMITTED
+        except Exception:
+            logger.exception("[LWD] failed to submit placement-only activation")
+        self._inflight.pop(inflight.request.request_id, None)
+        return LwdProbeSubmission.UNAVAILABLE
 
     def _model_name(self) -> str:
         model_config = self._vllm_config.model_config
@@ -408,6 +429,21 @@ class LwdEdgeProbeManager:
         if inflight.drain_task is not None and self._runtime is not None:
             self._runtime.cancel_task(inflight.drain_task)
 
+    def _record_failure(self, target: LwdConnectionId) -> None:
+        if self._health.record_failure((target.cloud_id, target.dp_idx)):
+            # The rotation skips this cloud DP until its cooldown expires
+            # (or a request to it succeeds) — the "all requests stayed on the
+            # other cloud" signature when the target is a runtime-adopted
+            # cloud whose HTTP endpoint is not answering.
+            logger.error(
+                "[LWD] probe target cloud=%d dp=%d entered cooldown "
+                "after repeated failures (url=%s); it re-enters "
+                "the rotation once a request succeeds",
+                target.cloud_id,
+                target.dp_idx,
+                self._targets.get(target),
+            )
+
     def drain(self) -> list[LwdProbeCompletion]:
         completions: list[LwdProbeCompletion] = []
         while True:
@@ -421,6 +457,13 @@ class LwdEdgeProbeManager:
             if kind == "activate":
                 connection_id = inflight.connection_id
                 candidate = inflight.candidate
+                if inflight.probe_skipped and connection_id is not None:
+                    if outcome is None:
+                        self._health.record_success(
+                            (connection_id.cloud_id, connection_id.dp_idx)
+                        )
+                    else:
+                        self._record_failure(connection_id)
                 completions.append(
                     LwdProbeCompletion(
                         inflight.request,
@@ -438,20 +481,7 @@ class LwdEdgeProbeManager:
             for target, result, chain, build_size, error in outcome:
                 dp_id = (target.cloud_id, target.dp_idx)
                 if error is not None or result is None:
-                    if self._health.record_failure(dp_id):
-                        # The rotation skips this cloud DP until its cooldown
-                        # expires (or a probe succeeds after it) — the
-                        # "all requests stayed on the other cloud"
-                        # signature when the target is a runtime-adopted
-                        # cloud whose HTTP endpoint is not answering.
-                        logger.error(
-                            "[LWD] probe target cloud=%d dp=%d entered cooldown "
-                            "after repeated failures (url=%s); it re-enters "
-                            "the rotation once a probe succeeds",
-                            target.cloud_id,
-                            target.dp_idx,
-                            self._targets.get(target),
-                        )
+                    self._record_failure(target)
                     failed.append(target)
                     continue
                 self._health.record_success(dp_id)
