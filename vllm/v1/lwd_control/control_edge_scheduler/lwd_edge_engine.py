@@ -7,9 +7,9 @@ announcement to the routed cloud DP rank; communication stays in the engine).
 
 Stepping is the native step_with_batch_queue, adapted at construction: host
 comm sizes the queue for dynamic scale-out (max instances x 2 slots), device
-comm keeps the depth-2 native baseline; is_pooling_model=True (no native
-sample_tokens) and an executor proxy (a normally completed batch returning
-None becomes a placeholder).
+comm uses a depth-3 queue with one slot dynamically reserved for UNEMBED;
+is_pooling_model=True (no native sample_tokens) and an executor proxy (a
+normally completed batch returning None becomes a placeholder).
 
 Startup blocks until every cloud DP rank accepted the handshake and sent its
 scheduling limits, within one handshake timeout; any failure stops the
@@ -72,10 +72,9 @@ from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
 )
 from vllm.v1.request import Request
 
-# Native batch queue depth: dispatched (embed + unembed) batches not yet
-# reaped. 2 keeps the pipeline aligned; the reference branch's 4 is
-# conservative, validate performance with 2 first.
-LWD_EDGE_BATCH_QUEUE_DEPTH = 2
+# Device comm reserves the last of three slots for UNEMBED when DOWN is
+# pending. Without DOWN, EMBED can use all three.
+LWD_EDGE_BATCH_QUEUE_DEPTH = 3
 # Host comm (UCX) scales the instance count dynamically, so the queue is
 # sized once for the maximum deployment instead of the assembly-time
 # connection count: LWD_EDGE_HOST_MAX_INSTANCES x slots. 2 slots is the
@@ -194,6 +193,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         else:
             self.batch_queue_size = LWD_EDGE_BATCH_QUEUE_DEPTH
         self.batch_queue = deque(maxlen=self.batch_queue_size)
+        self.scheduler.lwd_embed_queue_has_capacity = self._lwd_embed_queue_has_capacity
         self.step_fn = self.step_with_batch_queue
         self.model_executor = LwdEdgeExecutorProxy(self.model_executor)
         lwd_logger.info(
@@ -201,6 +201,16 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             "stepping depth=%d",
             len(self._lwd_clouds),
             self.batch_queue_size,
+        )
+
+    def _lwd_embed_queue_has_capacity(self) -> bool:
+        if self.lwd_config.topology.is_host_comm:
+            return True
+        batch_queue = self.batch_queue
+        assert batch_queue is not None
+        remaining = self.batch_queue_size - len(batch_queue)
+        return remaining > 1 or (
+            remaining == 1 and not self.scheduler.unembed_notify_queue
         )
 
     def _lwd_configure_prefix_cache(self) -> None:
