@@ -420,13 +420,15 @@ class LwdControlPlane(ABC):
             poller.register(socket, zmq.POLLIN)
         poller.register(outbound, zmq.POLLIN)
         while not self._stop.is_set():
-            # Drain the inproc queue while peer FIFOs have room. Blocked peers
-            # retain their FIFOs; inbound traffic continues to be processed.
             poller.poll(_LWD_IO_POLL_TICK_MS)
+            # Flush the engine's queue before dispatching inbound frames:
+            # dispatch wakes the engine, whose Python then competes with this
+            # thread for the GIL one zmq call at a time, and a burst queued
+            # during the poll would wait behind that.
+            self._drain_outbound(transport, outbound)
             self._drain_inbound(transport)
             if self._stop.is_set():
                 return
-            self._drain_outbound(transport, outbound)
             self._drain_pending(transport, poller)
             self._on_tick(transport, time.monotonic())
 
@@ -473,6 +475,8 @@ class LwdControlPlane(ABC):
     def _drain_outbound(
         self, transport: LwdControlTransport, outbound: zmq.Socket
     ) -> None:
+        # Drain the inproc queue while peer FIFOs have room. Blocked peers
+        # retain their FIFOs; inbound traffic continues to be processed.
         while True:
             # Once any peer FIFO reaches its bound, leave further messages in
             # the inproc PULL socket. This applies backpressure to senders
@@ -490,18 +494,18 @@ class LwdControlPlane(ABC):
             peer = lwd_decode_peer(peer_frame)
             self._held.setdefault(peer, deque()).append(payload)
 
-        # Retry only each FIFO's head, preserving per-peer ordering while
-        # allowing every other peer to make progress.
+        # Empty each peer FIFO in order. A full link keeps that peer's
+        # remaining payloads for the next iteration and only that peer's:
+        # the loop must never wait for new traffic to flush what is already
+        # queued, or a burst waits one poll tick per message.
         for peer, queue in list(self._held.items()):
+            while queue:
+                if not self._deliver(transport, peer, queue[0]):
+                    self._note_held(peer)
+                    break
+                queue.popleft()
             if not queue:
                 self._release_held(peer)
-                continue
-            if self._deliver(transport, peer, queue[0]):
-                queue.popleft()
-                if not queue:
-                    self._release_held(peer)
-            else:
-                self._note_held(peer)
 
     def _note_held(self, peer: LwdPeer) -> None:
         if peer not in self._held_since:
