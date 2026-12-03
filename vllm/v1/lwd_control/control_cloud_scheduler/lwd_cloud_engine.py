@@ -41,6 +41,15 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     LwdProbeQueryAdapter,
     init_lwd_prefix_cache,
 )
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
+    lwd_build_probe_responder,
+    lwd_refill_edge_shortfall,
+    lwd_truncate_to_edge_start,
+)
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_probe_responder import (
+    LwdPrefixIndexReplica,
+    LwdProbeResponder,
+)
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import (
     LwdBaseEngineCore,
 )
@@ -232,6 +241,8 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         self.scheduler.lwd_prefix_hits = self._lwd_ledger.prefix_hits
         self._lwd_coord_pending: queue.Queue[dict[str, Any]] = queue.Queue()
         self._lwd_control_processor = None
+        self._lwd_probe_replica: LwdPrefixIndexReplica | None = None
+        self._lwd_probe_responder: LwdProbeResponder | None = None
         self.cloud_control_event_queue = getattr(
             self, "cloud_control_event_queue", None
         )
@@ -249,6 +260,16 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
                 self._lwd_coord_pending,
                 self.cloud_control_event_queue,
                 poll_budget=coordination.probe_poll_budget,
+            )
+            assert self._lwd_probe_query is not None
+            (
+                self._lwd_probe_responder,
+                self._lwd_probe_replica,
+            ) = lwd_build_probe_responder(
+                self._lwd_probe_query,
+                self._lwd_prefix_enabled,
+                self.scheduler.kv_cache_manager,
+                self.cloud_control_event_queue,
             )
             threading.Thread(
                 target=self._lwd_coord_wake_loop,
@@ -275,6 +296,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             prefix_alignment_required=self._lwd_prefix_state.alignment_required,
             prefix_use_eagle=self._lwd_prefix_state.use_eagle,
             prefix_hash_block_size=prefix_hash_block_size,
+            prefix_replay_tokens=getattr(self.scheduler, "prefix_replay_tokens", 0),
         )
         self._lwd_register_recv_hint()
         # Business messages are handed to the engine input queue. Request,
@@ -451,6 +473,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             lwd_logger.exception("[LWD][prefix] reserve failed req=%s", request_id)
             self._lwd_send_prefix_ready(request_id, 0, nonce, error=str(exc))
             return
+        hit_tokens = lwd_truncate_to_edge_start(self.scheduler, request, hit_tokens)
         try:
             super().add_request(request, request_wave)
         except Exception:
@@ -461,6 +484,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             raise
         self._lwd_publish_usage_start(request)
         self._lwd_ledger.prefix_hits[request_id] = hit_tokens
+        lwd_refill_edge_shortfall(self.scheduler, request, hit_tokens)
         self._lwd_send_prefix_ready(request_id, hit_tokens, nonce)
 
     def _lwd_register_recv_hint(self) -> None:
@@ -752,6 +776,10 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         request.lwd_mrope_positions = req_notify.mrope_positions
         request.lwd_image_placeholder_spans = list(req_notify.image_placeholder_spans)
         request.lwd_prefix_nonce = req_notify.prefix_nonce
+        # A speculative edge already embeds from its probe hit: that row is
+        # the stager's floor and the cloud schedules no lower than it.
+        request.lwd_prefix_speculative = req_notify.prefix_speculative
+        request.lwd_prefix_start = req_notify.prefix_hit_tokens
         request.lwd_wire_hashes_adopted = (
             local_hasher is not None and len(req_notify.block_hashes) == expected
         )
@@ -784,13 +812,20 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         return sampling_params
 
     def _lwd_coord_wake_loop(self) -> None:
-        """Move MP commands to a local queue and wake the engine thread."""
+        """Hand MP commands to the probe responder, or when it declines (not a
+        probe, replica invalid) to a local queue that wakes the engine thread."""
         command_queue = self.cloud_control_command_queue
+        assert command_queue is not None, (
+            "[LWD] coordination wake loop requires the control command queue"
+        )
+        responder = self._lwd_probe_responder
         while True:
             try:
                 command = command_queue.get()
             except (EOFError, OSError):
                 return
+            if responder is not None and responder.answer(command):
+                continue
             self._lwd_coord_pending.put(command)
             self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None))
 
@@ -798,6 +833,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         probe_query = getattr(self, "_lwd_probe_query", None)
         if probe_query is None:
             return
+        replica = getattr(self, "_lwd_probe_replica", None)
+        if replica is not None:
+            replica.resync_if_needed()
         processor = getattr(
             self, "cloud_control_processor", self._lwd_control_processor
         )

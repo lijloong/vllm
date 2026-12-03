@@ -31,6 +31,9 @@ from vllm.v1.core.sched.scheduler import Scheduler as _NativeScheduler
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
     prefix_start,
 )
+from vllm.v1.lwd_control.control_cloud_scheduler.prefix.lwd_prefix_admission import (
+    lwd_prefix_replay_start,
+)
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
     LwdReqPhase,
@@ -196,17 +199,35 @@ class LwdCloudScheduler(LwdBaseScheduler):
         reservations.reserve_hit(request, groups, h_prime, shared_prefix_boundary)
         if h_prime >= floor:
             return True
+        # Same replay window as the speculative shortfall: the batch starts at
+        # f(h_prime) and the edge's stream at f(floor), so the refill spans
+        # exactly the gap between them.
+        self.lwd_request_refill(
+            request,
+            lwd_prefix_replay_start(self, request, h_prime),
+            lwd_prefix_replay_start(self, request, floor),
+            h_prime,
+        )
+        return False
 
+    def lwd_request_refill(
+        self, request: Request, start_row: int, floor: int, hit_tokens: int
+    ) -> None:
+        """Gate ``request`` until the edge re-sends rows ``[start_row, floor)``.
+
+        ``floor`` is the row the edge embeds from (the stager's stage floor),
+        ``hit_tokens`` the hit to schedule from once the refill lands and
+        ``start_row`` that hit minus any bounded replay. ``lwd_refill_done``
+        lifts the gate for this generation only."""
         sender = getattr(self, "lwd_refill_sender", None)
         if sender is None:
             raise RuntimeError("[LWD] refill channel is not wired")
         prefix_nonce = getattr(request, "lwd_prefix_nonce", 0)
         self._lwd_refill_gate.add(request.request_id)
         self._lwd_refill_pending[request.request_id] = _LwdRefillPending(
-            h_prime, prefix_nonce
+            hit_tokens, prefix_nonce
         )
-        sender(request.request_id, h_prime, floor, prefix_nonce)
-        return False
+        sender(request.request_id, start_row, floor, prefix_nonce)
 
     def lwd_refill_done(self, request_id: str, prefix_nonce: int = 0) -> None:
         """Lift only the gate belonging to this exact request generation."""

@@ -15,6 +15,7 @@ from vllm.config.lwd import LwdConnectionId
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import LwdBatch, LwdBatchType, SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
     LwdCloudEngineCoreMixin,
 )
@@ -31,6 +32,7 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdAbortNotify,
     LwdRangeItem,
@@ -56,6 +58,11 @@ class _DoneMq:
         if self.items:
             return self.items.pop(0)
         raise TimeoutError
+
+
+def _append_and_return(items: list[Any], marker: Any, result: Any) -> Any:
+    items.append(marker)
+    return result
 
 
 def _request(
@@ -134,6 +141,7 @@ def _prefix_scheduler(
 
 def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixin:
     engine = LwdCloudEngineCoreMixin.__new__(LwdCloudEngineCoreMixin)
+    engine.lwd_config = SimpleNamespace(instance_id=0)
     engine.scheduler = SimpleNamespace(
         lwd_recv_rows={},
         pending_c2e=[],
@@ -423,6 +431,60 @@ def test_range_notify_without_prompt_length_fails_fast() -> None:
 
     with pytest.raises(RuntimeError, match="before RequestNotify"):
         engine._lwd_handle_range_notify(_CONNECTION, notify)
+
+
+def test_range_notify_dispatch_queues_and_the_engine_drain_posts_the_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The IO thread only hands the range to the engine; the hint is posted
+    when the engine's input drain tracks it, once per seqno."""
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8, "b": 6})
+    engine.input_queue = queue.Queue()
+    posted: list[Any] = []
+    monkeypatch.setattr(
+        lwd_pre_recv, "make_recv_hint", lambda *args, **kwargs: (args, kwargs)
+    )
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", posted.append)
+    notify = LwdRangeNotify(
+        7,
+        [
+            LwdRangeItem("a", 2, 3, prefix_nonce=3, prompt_len=8),
+            LwdRangeItem("b", 1, 2, prefix_nonce=5, prompt_len=6),
+        ],
+    )
+
+    assert engine._lwd_dispatch_message(LwdPeer(0, 0), notify)
+    assert posted == [], "the IO thread posts nothing itself"
+    request_type, wakeup = engine.input_queue.get_nowait()
+    assert request_type is EngineCoreRequestType.WAKEUP
+    assert wakeup == (LwdPeer(0, 0), notify)
+
+    engine._lwd_handle_range_notify(_CONNECTION, notify)
+    args, kwargs = posted[0]
+    assert args == (7, 5)
+    assert kwargs == {
+        "connection_id": _CONNECTION,
+        "req_ids": ["a", "b"],
+        "rows": [3, 2],
+        "prompt_offsets": [2, 1],
+        "prompt_lens": [8, 6],
+        "prefix_nonces": [3, 5],
+    }
+    assert engine._lwd_ledger.pending_seqnos == {_CONNECTION: {7: {"a", "b"}}}
+
+    engine._lwd_dispatch_message(LwdPeer(0, 0), notify)
+    engine._lwd_handle_range_notify(_CONNECTION, notify)
+    assert len(posted) == 1, "a replayed seqno posts nothing"
+
+    engine._lwd_dispatch_message(
+        LwdPeer(0, 0), LwdRangeNotify(8, [LwdRangeItem("a", 5, 3, prompt_len=8)])
+    )
+    engine._lwd_handle_range_notify(
+        _CONNECTION, LwdRangeNotify(8, [LwdRangeItem("a", 5, 3, prompt_len=8)])
+    )
+    assert [call[0][0] for call in posted] == [7, 8]
 
 
 def test_done_arrivals_merge_by_max_and_keep_watermark_items(
