@@ -52,6 +52,9 @@ class _LwdEngineListener:
     def on_peer_up(self, peer: LwdPeer) -> None:
         # The sender belongs to the engine thread, so registration is handled
         # there; input_queue FIFO puts it before any request from `peer`.
+        # IO-thread role state is reset right here, synchronously: the next
+        # frame this loop dispatches may already belong to the new session.
+        self._engine._lwd_on_peer_up_io_thread(peer)
         self._engine.input_queue.put_nowait(
             (EngineCoreRequestType.WAKEUP, _LwdPeerUp(peer))
         )
@@ -165,6 +168,10 @@ class LwdBaseEngineCore(EngineCoreProc):
     def _lwd_dispatch_message(self, peer: LwdPeer, msg: LwdMessage) -> bool:
         """IO thread; must not block. True = handled, False = unknown."""
         raise NotImplementedError
+
+    def _lwd_on_peer_up_io_thread(self, peer: LwdPeer) -> None:
+        """IO thread: `peer` (re)registered; role state kept on this thread is
+        reset here, before the session's first payload is dispatched."""
 
     def _lwd_handle_peer_registered(self, peer: LwdPeer) -> None:
         """Engine thread: `peer` completed the handshake."""

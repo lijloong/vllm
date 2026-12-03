@@ -14,12 +14,12 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
     LwdEdgeScheduler,
 )
 from vllm.v1.lwd_control.control_scheduler.lwd_base_engine import LwdBaseEngineCore
-from vllm.v1.lwd_control.lwd_model.lwd_model_family import LwdMropeModelFamily
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LWD_SAMPLING_DEFAULTS,
     LwdAbortNotify,
     LwdRequestNotify,
 )
+from vllm.v1.lwd_control.lwd_model.lwd_model_family import LwdMropeModelFamily
 
 DP0 = LwdConnectionId(0, 0, 0)
 DP1 = LwdConnectionId(0, 0, 1)
@@ -136,6 +136,7 @@ def test_range_leaves_mrope_bytes_empty_and_full_prompt_is_read_only() -> None:
     scheduler = _scheduler()
     scheduler.lwd_model_family._positions["r1"] = Positions()
     scheduler.requests["r1"] = SimpleNamespace(
+        num_prompt_tokens=5,
         num_computed_tokens=5,
         prompt_token_ids=[0, 1, 2, 3, 4],
         lwd_prefix_nonce=11,
@@ -147,6 +148,7 @@ def test_range_leaves_mrope_bytes_empty_and_full_prompt_is_read_only() -> None:
     items, _, _, _, _ = built
     assert items[0].has_mrope
     assert items[0].prefix_nonce == 11
+    assert items[0].prompt_len == 5
     assert items[0].mrope_positions == b""
     assert scheduler.lwd_mrope_positions("r1") == b"full-prompt"
 
