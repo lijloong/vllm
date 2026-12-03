@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from vllm.config.lwd import LwdConnectionId
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import LwdBatch, LwdBatchType, SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.engine import EngineCoreRequestType
 from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_engine import (
     LwdCloudEngineCoreMixin,
 )
@@ -31,6 +33,7 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_prefix_cache import (
 from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
 )
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdPeer
 from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdAbortNotify,
     LwdRangeItem,
@@ -164,6 +167,7 @@ def _prefix_scheduler(
 
 def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixin:
     engine = LwdCloudEngineCoreMixin.__new__(LwdCloudEngineCoreMixin)
+    engine.lwd_config = SimpleNamespace(instance_id=0)
     engine.scheduler = SimpleNamespace(
         lwd_recv_rows={},
         pending_c2e=[],
@@ -173,7 +177,16 @@ def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixi
     engine._lwd_ledger = LwdCloudLedger(engine.scheduler)
     engine._lwd_ledger.prompt_lens = dict(prompt_lens or {})
     engine._lwd_done_mqs = {_CONNECTION: _DoneMq()}
+    engine._lwd_posted_range_seqnos = {}
+    engine._lwd_hint_post_queue = queue.SimpleQueue()
+    engine._lwd_hint_post_stop = threading.Event()
     return engine
+
+
+def _drain_hints(engine: LwdCloudEngineCoreMixin) -> None:
+    """Run the posting thread's loop inline until its shutdown sentinel."""
+    engine._lwd_hint_post_queue.put(None)
+    engine._lwd_hint_poster_loop()
 
 
 def _allow_request_add(engine: LwdCloudEngineCoreMixin) -> None:
@@ -484,6 +497,7 @@ def test_range_notify_posts_only_extended_hint(monkeypatch: pytest.MonkeyPatch) 
     )
 
     engine._lwd_handle_range_notify(_CONNECTION, notify)
+    _drain_hints(engine)
     args, kwargs = posted[0]
     assert args == (7, 5)
     assert kwargs == {
@@ -502,6 +516,156 @@ def test_range_notify_without_prompt_length_fails_fast() -> None:
 
     with pytest.raises(RuntimeError, match="before RequestNotify"):
         engine._lwd_handle_range_notify(_CONNECTION, notify)
+
+
+def test_range_notify_posts_its_hint_on_arrival_from_the_io_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The receive is posted when the range reaches the control-plane IO
+    thread, not when the engine's input drain tracks it a step later; the
+    engine only tracks a range that carried its prompt length."""
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8, "b": 6})
+    engine.input_queue = queue.Queue()
+    posted: list[Any] = []
+    monkeypatch.setattr(
+        lwd_pre_recv, "make_recv_hint", lambda *args, **kwargs: (args, kwargs)
+    )
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", posted.append)
+    notify = LwdRangeNotify(
+        7,
+        [
+            LwdRangeItem("a", 2, 3, prefix_nonce=3, prompt_len=8),
+            LwdRangeItem("b", 1, 2, prefix_nonce=5, prompt_len=6),
+        ],
+    )
+
+    assert engine._lwd_dispatch_message(LwdPeer(0, 0), notify)
+    _drain_hints(engine)
+    args, kwargs = posted[0]
+    assert args == (7, 5)
+    assert kwargs == {
+        "connection_id": _CONNECTION,
+        "req_ids": ["e0-a", "e0-b"],
+        "rows": [3, 2],
+        "prompt_offsets": [2, 1],
+        "prompt_lens": [8, 6],
+        "prefix_nonces": [3, 5],
+    }
+    request_type, wakeup = engine.input_queue.get_nowait()
+    assert request_type is EngineCoreRequestType.WAKEUP
+    assert wakeup == (LwdPeer(0, 0), notify)
+
+    engine._lwd_handle_range_notify(_CONNECTION, notify)
+    _drain_hints(engine)
+    assert engine._lwd_ledger.pending_seqnos == {_CONNECTION: {7: {"a", "b"}}}
+    assert len(posted) == 1, "the engine must not post an already-posted hint"
+
+    engine._lwd_dispatch_message(LwdPeer(0, 0), notify)
+    _drain_hints(engine)
+    assert len(posted) == 1, "a replayed seqno posts nothing"
+    engine._lwd_dispatch_message(
+        LwdPeer(0, 0), LwdRangeNotify(8, [LwdRangeItem("a", 5, 3, prompt_len=8)])
+    )
+    _drain_hints(engine)
+    assert [call[0][0] for call in posted] == [7, 8]
+
+    # A re-registered edge restarts its seqno stream; the IO thread's
+    # high-water mark is reset at registration, so its first range posts.
+    engine._lwd_posted_range_seqnos[_CONNECTION] = 9
+    engine._lwd_on_peer_up_io_thread(LwdPeer(0, 0))
+    engine._lwd_dispatch_message(
+        LwdPeer(0, 0), LwdRangeNotify(1, [LwdRangeItem("a", 0, 3, prompt_len=8)])
+    )
+    _drain_hints(engine)
+    assert [call[0][0] for call in posted] == [7, 8, 1]
+
+
+def test_range_notify_on_arrival_leaves_failed_connections_and_legacy_ranges_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8})
+    engine.input_queue = queue.Queue()
+    posted: list[Any] = []
+    monkeypatch.setattr(
+        lwd_pre_recv, "make_recv_hint", lambda *args, **kwargs: (args, kwargs)
+    )
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", posted.append)
+    legacy = LwdRangeNotify(1, [LwdRangeItem("a", 0, 3)])
+
+    engine._lwd_dispatch_message(LwdPeer(0, 0), legacy)
+    _drain_hints(engine)
+    assert posted == []
+    assert engine.input_queue.get_nowait()[1] == (LwdPeer(0, 0), legacy)
+    engine._lwd_handle_range_notify(_CONNECTION, legacy)
+    _drain_hints(engine)
+    assert [call[1]["prompt_lens"] for call in posted] == [[8]]
+
+    engine._lwd_ledger.failed_connections.add(_CONNECTION)
+    engine._lwd_dispatch_message(
+        LwdPeer(0, 0), LwdRangeNotify(2, [LwdRangeItem("a", 3, 3, prompt_len=8)])
+    )
+    _drain_hints(engine)
+    assert len(posted) == 1
+
+
+def test_hint_post_failure_fails_the_engine_unless_shutting_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8})
+    engine.input_queue = queue.Queue()
+    monkeypatch.setattr(
+        lwd_pre_recv, "make_recv_hint", lambda *args, **kwargs: (args, kwargs)
+    )
+
+    def refuse(hint: Any) -> None:
+        raise RuntimeError("comm thread gone")
+
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", refuse)
+    engine._lwd_post_recv_hint(_CONNECTION, 1, [LwdRangeItem("a", 0, 3)], ["a"], [8])
+
+    _drain_hints(engine)
+    request_type, failure = engine.input_queue.get_nowait()
+    assert request_type is EngineCoreRequestType.EXECUTOR_FAILED
+    assert "posting a range hint" in failure.reason
+
+    engine._lwd_hint_post_queue = queue.SimpleQueue()
+    engine._lwd_hint_post_stop.set()
+    engine._lwd_post_recv_hint(_CONNECTION, 2, [LwdRangeItem("a", 0, 3)], ["a"], [8])
+    _drain_hints(engine)
+    assert engine.input_queue.empty(), "a failure during shutdown is silent"
+
+
+def test_schedule_step_merges_arrivals_before_collecting_windows() -> None:
+    """A completion can already be waiting when the input drain tracks its
+    range (the IO thread posted that receive on arrival): merged at the
+    schedule point, the rows make the request schedulable in this step."""
+    request = _request()
+    scheduler = _scheduler(request)
+    scheduler.max_num_scheduled_tokens = 10
+    calls: list[Any] = []
+    scheduler.lwd_drain_arrivals = lambda: _append_and_return(
+        calls, "drain", scheduler.lwd_recv_rows.setdefault("p", 10)
+    )
+    real_collect = scheduler._lwd_collect_prefill_windows
+
+    def collect(room: int) -> list[_LwdPrefillWindow]:
+        windows = real_collect(room)
+        calls.append(("windows", [window.num_rows for window in windows]))
+        return windows
+
+    scheduler._lwd_collect_prefill_windows = collect
+    scheduler._lwd_schedule = lambda ids, token_budget_cap=None: (
+        SchedulerOutput.make_empty()
+    )
+
+    scheduler._lwd_schedule_step()
+    assert calls == ["drain", ("windows", [8])]
 
 
 def test_done_arrivals_merge_by_max_and_keep_watermark_items(
@@ -613,6 +777,7 @@ def test_abort_before_mixed_range_still_posts_complete_hint(
     )
 
     engine._lwd_handle_range_notify(_CONNECTION, notify)
+    _drain_hints(engine)
     args, kwargs = posted[0]
     assert args == (7, 5)
     assert kwargs["connection_id"] == _CONNECTION

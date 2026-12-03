@@ -33,36 +33,41 @@ A device slot is bounded by the maximum batched UP payload and is released after
 sequenceDiagram
     participant ES as Edge scheduler
     participant EW as Edge worker
+    participant CIO as Cloud control-plane IO thread
     participant CE as Cloud engine
     participant CT as Cloud endpoint comm thread
     participant HS as Host stager / copy streams
     participant CS as Cloud scheduler
     participant CR as Cloud model runner
 
-    ES->>CE: RequestNotify(prompt metadata, hashes, optional nonce)
+    ES->>CIO: RequestNotify(prompt metadata, hashes, optional nonce)
+    CIO->>CE: WAKEUP(RequestNotify)
     opt Prefix caching enabled
         CE-->>ES: READY(nonce, H) after pinned reservation
     end
-    ES->>CE: RangeNotify(seqno, request rows and offsets)
-    CE->>CT: Sideband hint(seqno, rows, offsets, prompt lengths)
+    ES->>CIO: RangeNotify(seqno, rows, offsets, prompt_len per item)
+    CIO->>CT: Sideband hint(seqno, rows, offsets, prompt lengths) on arrival
+    CIO->>CE: WAKEUP(RangeNotify) for tracking
     CT->>HS: Allocate device slot and full-prompt host buffers
     CT->>HS: Plan per-request D2H segments and post UP irecv
     ES->>EW: EMBED batch with the same seqno
     EW->>HS: UP embeddings and optional DSV4 tail
     HS->>HS: recv done_event -> segmented D2H -> staged_event
     CT->>CE: Report (UP, seqno) and cumulative rows offset + rows
-    CE->>CS: Advance channel watermark and per-request W1 by max
+    CE->>CS: Track the range in the input drain, then at the schedule point merge arrivals: advance channel watermark and per-request W1 by max
     CS->>CS: Select windows and verify W2
     CS->>CR: Dispatch native mixed prefill/decode batch
     CR->>HS: H2D selected host windows; advance consumed
     CR->>CR: TP broadcast and inject remote embeddings / DSV4 tails
 ```
 
-A hint is geometry and an early-posting trigger, **not** proof of arrival. `RangeNotify` alone never advances W1. The arrival report is emitted only after both the receive completion event and the D2H staging event complete. The engine drains that report at the start of a step, merges each cumulative request row count by maximum, and separately advances the UP channel watermark.
+A hint is geometry and an early-posting trigger, **not** proof of arrival. `RangeNotify` alone never advances W1. The arrival report is emitted only after both the receive completion event and the D2H staging event complete. The engine merges each cumulative request row count by maximum and separately advances the UP channel watermark at the schedule point, after the step's input drain has tracked its ranges and before any prefill window is collected.
 
 ### Hint and arrival contract
 
 Each hint carries `seqno`, total rows, and aligned request-ID, chunk-row, prompt-offset, and prompt-length tables. Duplicate hints and range notifications do not submit another receive. The stager plans source segments for the entire batch so that skipping an ended request does not shift the source offsets of live requests.
+
+The cloud control-plane IO thread posts the hint the moment the `RangeNotify` arrives, from the prompt length each range item carries, so the UP transfer is in flight before the engine's next step. Posting from the engine's input drain instead left the rows landing after the scheduling that followed the drain, which cost every new request a full step of first-token latency (measured P50 456 ms under a 50-concurrency load). Ranges of legacy edges carry no prompt length and are still posted by the engine from its ledger once tracked; a failed connection gets no receive. Each connection's posted high-water mark lives on the IO thread and is reset at (re)registration (`_lwd_on_peer_up_io_thread`), like the engine's `latest_seqnos`, so a restarted edge whose seqno stream restarts from zero still gets its first range posted. Both threads only build the hint and hand it to the `lwd-hint-poster` thread, which writes the HINT log line and performs the hint MQ enqueue. The enqueue is blocking by design, and the comm thread can hold the ring for tens of milliseconds while it allocates a slot, which on the IO thread delayed every C2E and inbound frame of the DP rank (dispatch P50 24 ms, max 64 ms per stall); the log write is synchronous under a lock shared with the engine thread's logging and stalled the IO thread for up to 144 ms. A post failure fails the engine as before; the poster stops on a `None` sentinel at shutdown. Because a completion can now be waiting for a seqno the engine tracked only moments earlier, the arrival drain runs inside the scheduler's step (`LwdCloudScheduler._lwd_schedule_step`) rather than at the head of `step()`: `_lwd_note_arrived` drops completions of untracked seqnos, so the drain must follow the track.
 
 After D2H completion, `publish_received` advances each live request's contiguous W1 and releases the device slot. The completion report contains `(request_id, offset + rows)`, so the scheduler receives cumulative rather than per-chunk row counts.
 
@@ -142,8 +147,8 @@ Each request's host buffer has the analogous full-prompt layout `[prompt embeddi
 
 | Area | Implementation |
 | --- | --- |
-| Hint creation and completion drain | `vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_engine.py` |
-| W1 window selection and W2 verification | `vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_scheduler.py` |
+| Hint posting (control-plane IO thread on arrival; legacy ranges from the engine's input drain; enqueue on the `lwd-hint-poster` thread) and completion drain | `vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_engine.py` |
+| Arrival drain hook at the schedule point, W1 window selection and W2 verification | `vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_scheduler.py` |
 | Prefix reservations and refill negotiation | `control_cloud_scheduler/lwd_prefix_cache.py`, `control_edge_scheduler/lwd_edge_prefix_control.py` |
 | Range, send-watermark, and abort routing | `vllm/v1/lwd_control/control_edge_scheduler/` |
 | Hint/arrival sideband protocol | `vllm_ascend/worker/lwd_cloud_model/lwd_pre_recv.py` |

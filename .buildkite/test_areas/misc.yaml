@@ -301,7 +301,16 @@ steps:
     - vllm/v1/lwd_control/lwd_comm/lwd_control_plane_factory.py
     - vllm/v1/lwd_control/lwd_comm/lwd_handshake.py
     - vllm/v1/lwd_control/lwd_comm/lwd_link_protocol.py
+    - vllm/v1/lwd_control/lwd_comm/lwd_messages.py
+    - vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_control.py
+    - vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_engine.py
     - vllm/v1/lwd_control/control_cloud_scheduler/lwd_cloud_scheduler.py
+    - vllm/v1/lwd_control/control_cloud_scheduler/lwd_prefix_cache.py
+    - vllm/v1/lwd_control/control_cloud_scheduler/lwd_probe_responder.py
+    - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_engine.py
+    - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_prefix_control.py
+    - vllm/v1/lwd_control/control_edge_scheduler/lwd_edge_scheduler.py
+    - vllm/v1/lwd_control/control_edge_scheduler/lwd_probe_runtime.py
     - vllm/v1/worker/gpu/async_utils.py
     - vllm/v1/worker/gpu/lwd/
     - vllm/v1/worker/gpu/model_states/__init__.py
@@ -309,10 +318,14 @@ steps:
     - vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
     - tests/v1/lwd_control/conftest.py
     - tests/v1/lwd_comm/
+    - tests/v1/lwd_control/test_lwd_cloud_arrival.py
+    - tests/v1/lwd_control/test_lwd_control_plane_burst.py
     - tests/v1/lwd_control/test_lwd_ctrl_plane_qos.py
     - tests/v1/lwd_control/test_lwd_edge_seat_billing.py
+    - tests/v1/lwd_control/test_lwd_edge_speculative_prefix.py
     - tests/v1/lwd_control/test_lwd_handshake.py
-    - tests/v1/lwd_control/test_lwd_cloud_arrival.py
+    - tests/v1/lwd_control/test_lwd_probe_replica_hit.py
+    - tests/v1/lwd_control/test_lwd_probe_responder.py
     - tests/v1/worker/gpu/conftest.py
     - tests/v1/worker/gpu/lwd/
     - tests/v1/worker/gpu/test_async_utils.py
@@ -322,10 +335,14 @@ steps:
     - >-
       pytest -v -s
       v1/lwd_comm/test_ucx_shm.py
+      v1/lwd_control/test_lwd_cloud_arrival.py
+      v1/lwd_control/test_lwd_control_plane_burst.py
       v1/lwd_control/test_lwd_ctrl_plane_qos.py
       v1/lwd_control/test_lwd_edge_seat_billing.py
+      v1/lwd_control/test_lwd_edge_speculative_prefix.py
       v1/lwd_control/test_lwd_handshake.py
-      v1/lwd_control/test_lwd_cloud_arrival.py
+      v1/lwd_control/test_lwd_probe_replica_hit.py
+      v1/lwd_control/test_lwd_probe_responder.py
       v1/worker/gpu/lwd
       v1/worker/gpu/test_async_utils.py
 

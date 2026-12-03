@@ -54,6 +54,18 @@ LwdDownCarrier = tuple[torch.Tensor, list[str], int, int]
 executor output thread."""
 
 
+def lwd_prefix_replay_start(scheduler: Any, request: Request, hit_tokens: int) -> int:
+    """Row a batch starts from for ``hit_tokens``: the hit minus the bounded
+    replay window, unless a KV load already carries the window."""
+    connector = getattr(scheduler, "connector", None)
+    if hit_tokens <= 0 or (
+        connector is not None and scheduler._load_restores_replay_window(request)
+    ):
+        return hit_tokens
+    replay_tokens = getattr(scheduler, "prefix_replay_tokens", 0)
+    return hit_tokens - min(hit_tokens, replay_tokens)
+
+
 @dataclass
 class LwdC2eMeta:
     """Step metadata unpacked from the cloud worker's DOWN carrier."""
@@ -99,10 +111,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self.lwd_finished_records: dict[str, tuple[int, int | None, int]] = {}
         self.lwd_hash_block_size = 0
         self.lwd_prefix_hits: dict[str, int] = {}
-        # Wired by the cloud engine during assembly (prefix-cache init):
-        # reservation table + refill notify sender, or None with caching off.
+        # Wired by the cloud engine during assembly: merges early-recv
+        # completions right before windows are collected (prefix-cache init
+        # also wires the reservation table + refill notify sender here).
         self.lwd_prefix_reservations: LwdPrefixReservations | None = None
         self.lwd_refill_sender: Callable[[str, int, int, int], None] | None = None
+        self.lwd_drain_arrivals: Callable[[], None] | None = None
         lwd_logger.info("[cloud-sched] arrival-driven prefill/decode scheduling")
 
     def has_requests(self) -> bool:
@@ -110,6 +124,14 @@ class LwdCloudScheduler(LwdBaseScheduler):
         return bool(self._lwd_abort_pending) or super().has_requests()
 
     def _lwd_schedule_step(self) -> SchedulerOutput:
+        # The IO thread posts receives on arrival, so a completion can be
+        # waiting for a seqno the input drain tracked only moments ago:
+        # merge arrivals here, after that drain and before any window is
+        # collected, or the rows would surface one step late (or, before the
+        # seqno is tracked, be dropped by _lwd_note_arrived).
+        drain_arrivals = getattr(self, "lwd_drain_arrivals", None)
+        if drain_arrivals is not None:
+            drain_arrivals()
         decode_ids = self._lwd_collect_decode_requests()
         decode_exact = self._lwd_compute_decode_consumption(decode_ids)
         room = self.max_num_scheduled_tokens - decode_exact
@@ -205,17 +227,35 @@ class LwdCloudScheduler(LwdBaseScheduler):
         reservations.reserve_hit(request, groups, h_prime, shared_prefix_boundary)
         if h_prime >= floor:
             return True
+        # Same replay window as the speculative shortfall: the batch starts at
+        # f(h_prime) and the edge's stream at f(floor), so the refill spans
+        # exactly the gap between them.
+        self.lwd_request_refill(
+            request,
+            lwd_prefix_replay_start(self, request, h_prime),
+            lwd_prefix_replay_start(self, request, floor),
+            h_prime,
+        )
+        return False
 
+    def lwd_request_refill(
+        self, request: Request, start_row: int, floor: int, hit_tokens: int
+    ) -> None:
+        """Gate ``request`` until the edge re-sends rows ``[start_row, floor)``.
+
+        ``floor`` is the row the edge embeds from (the stager's stage floor),
+        ``hit_tokens`` the hit to schedule from once the refill lands and
+        ``start_row`` that hit minus any bounded replay. ``lwd_refill_done``
+        lifts the gate for this generation only."""
         sender = getattr(self, "lwd_refill_sender", None)
         if sender is None:
             raise RuntimeError("[LWD] refill channel is not wired")
         prefix_nonce = getattr(request, "lwd_prefix_nonce", 0)
         self._lwd_refill_gate.add(request.request_id)
         self._lwd_refill_pending[request.request_id] = _LwdRefillPending(
-            h_prime, prefix_nonce
+            hit_tokens, prefix_nonce
         )
-        sender(request.request_id, h_prime, floor, prefix_nonce)
-        return False
+        sender(request.request_id, start_row, floor, prefix_nonce)
 
     def lwd_refill_done(self, request_id: str, prefix_nonce: int = 0) -> None:
         """Lift only the gate belonging to this exact request generation."""
