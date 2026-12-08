@@ -414,6 +414,9 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
         if request_id not in self._lwd_ledger.request_routes:
             # Every legitimate ADD follows a RequestNotify that registered the
             # route; a missing route with no abort tombstone is a wiring bug.
+            # Native API requests have no route either. If one reaches this guard,
+            # the uncaught exception shuts down EngineCore; AsyncLLM rejects such
+            # requests before ADD.
             raise RuntimeError(f"[LWD] ADD without a request route: {request_id}")
         if not self._lwd_prefix_enabled:
             super().add_request(request, request_wave)

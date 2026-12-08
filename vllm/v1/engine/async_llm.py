@@ -382,6 +382,15 @@ class AsyncLLM(EngineClient):
         if self.errored:
             raise EngineDeadError()
 
+        lwd_config = self.vllm_config.lwd_config
+        if lwd_config is not None and lwd_config.role == "cloud":
+            # LWD cloud requests require edge-provided RequestNotify and UP data.
+            # Native API requests provide neither, so direct inference is unsupported.
+            raise VLLMValidationError(
+                "Direct inference requests to an LWD cloud instance are not supported; "
+                "send the request to an LWD edge API endpoint."
+            )
+
         is_pooling = isinstance(params, PoolingParams)
 
         if (
