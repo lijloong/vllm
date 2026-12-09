@@ -15,6 +15,8 @@ same image was re-encoded 30-way under concurrency).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,11 +24,17 @@ import torch
 from vllm.lwd_logger import lwd_logger
 
 if TYPE_CHECKING:
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.multimodal.inputs import (
+        BatchedTensorInputs,
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
     from vllm.v1.core.sched.output import LwdEmbedBatch
 
-# mm_hash encode cache capacity (entries; one 1080p item is about 26MB HBM)
-_LWD_MM_HASH_CACHE_MAX_ITEMS = 32
+# mm_hash encode cache capacity (bytes of encoder output; one 1080p image is
+# about 26MB HBM, one video is an order of magnitude more).
+_LWD_MM_HASH_CACHE_MAX_BYTES = 1 << 30
 
 
 class LwdEdgeMmCache:
@@ -35,6 +43,8 @@ class LwdEdgeMmCache:
     def __init__(self) -> None:
         self._features: dict[str, list[MultiModalFeatureSpec]] = {}
         self._hash_embeds: dict[str, object] = {}
+        self._hash_embed_sizes: dict[str, int] = {}
+        self._hash_embeds_nbytes = 0
 
     def register(self, req_id: str, feats: list[MultiModalFeatureSpec]) -> None:
         """Record a new request's MM features (first chunk carries data)."""
@@ -87,9 +97,8 @@ class LwdEdgeMmCache:
         syncs) dominates, and serializing per request would pay it N times
         — those serial calls also sit inside the worker's embed execution
         and block later unembed deliveries. Cache key (identifier) and
-        capacity-eviction semantics are unchanged; backfill order =
-        collection order (req_ids order × per-request feature order), and
-        the batched outputs are consumed in the same order — any
+        backfill order = collection order (req_ids order × per-request
+        feature order), and the outputs are consumed in the same order — any
         misordering misattributes embeddings, with a total-count assert as
         the backstop."""
         missing_features = []
@@ -115,35 +124,32 @@ class LwdEdgeMmCache:
         if not missing_features:
             return
         _t_enc = time.monotonic()
-        from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
-        mm_kwargs = [
-            (f.modality, f.data) for f in missing_features if f.data is not None
-        ]
-        outputs_by_modality: dict[str, list[torch.Tensor]] = {}
-        num_outputs = 0
-        for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            mm_kwargs,
-            device=device,
-            pin_memory=pin_memory,
-        ):
-            batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
-            assert len(batch_outputs) == num_items, (
-                f"encoder outputs {len(batch_outputs)} != items {num_items} "
-                f"(modality={modality})"
-            )
-            outputs_by_modality.setdefault(modality, []).extend(batch_outputs)
-            num_outputs += len(batch_outputs)
-        assert num_outputs == len(missing_features), (
-            f"encoder outputs {num_outputs} != missing features {len(missing_features)}"
+        outputs: list[object] = []
+        for modality, group in groupby(missing_features, key=lambda f: f.modality):
+            items = [
+                (modality, feature.data)
+                for feature in group
+                if feature.data is not None
+            ]
+            for batch_modality, num_items, mm_kwargs_batch in _iter_encode_batches(
+                modality,
+                items,
+                device=device,
+                pin_memory=pin_memory,
+            ):
+                batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
+                assert len(batch_outputs) == num_items, (
+                    f"encoder outputs {len(batch_outputs)} != items {num_items} "
+                    f"(modality={batch_modality})"
+                )
+                outputs.extend(batch_outputs)
+        assert len(outputs) == len(missing_features), (
+            f"encoder outputs {len(outputs)} != "
+            f"missing features {len(missing_features)}"
         )
-        for feature in missing_features:
-            self._hash_embeds[feature.identifier] = outputs_by_modality[
-                feature.modality
-            ].pop(0)
-        # Capacity eviction is FIFO; an evicted item is re-encoded on reuse.
-        while len(self._hash_embeds) > _LWD_MM_HASH_CACHE_MAX_ITEMS:
-            self._hash_embeds.pop(next(iter(self._hash_embeds)))
+        for feature, output in zip(missing_features, outputs, strict=True):
+            self._store_embed(feature.identifier, output)
         # Encoder runs only on cache misses; cache hits are not re-encoded.
         lwd_logger.debug(
             "[Lwd][perf] mm-encoder reqs=%d items=%d dur=%.2fms",
@@ -151,6 +157,24 @@ class LwdEdgeMmCache:
             len(missing_features),
             (time.monotonic() - _t_enc) * 1000,
         )
+
+    def _store_embed(self, identifier: str, embeds: object) -> None:
+        """Cache one encoder output and evict FIFO until the budget fits.
+
+        The entry just stored always survives, so an item larger than the
+        whole budget is still usable for the request that produced it.
+        """
+        size = _embeds_nbytes(embeds)
+        self._hash_embeds[identifier] = embeds
+        self._hash_embed_sizes[identifier] = size
+        self._hash_embeds_nbytes += size
+        while (
+            self._hash_embeds_nbytes > _LWD_MM_HASH_CACHE_MAX_BYTES
+            and len(self._hash_embeds) > 1
+        ):
+            evicted = next(iter(self._hash_embeds))
+            self._hash_embeds.pop(evicted)
+            self._hash_embeds_nbytes -= self._hash_embed_sizes.pop(evicted)
 
     def encoder_outputs(
         self, req_id: str, p_offset: int, n: int
@@ -247,3 +271,39 @@ class LwdEdgeMmCache:
                 self.release_request(req_id)
             req_start += n
         return mm_embeds, is_mm
+
+
+def _iter_encode_batches(
+    modality: str,
+    items: list[tuple[str, MultiModalKwargsItem]],
+    *,
+    device: torch.device,
+    pin_memory: bool,
+) -> Iterator[tuple[str, int, BatchedTensorInputs]]:
+    """Group items into encoder calls; video goes one item at a time.
+
+    One video already spans thousands of vision tokens and the edge has no
+    encoder budget, so a multi-video forward would size the peak by the whole
+    batch.
+    """
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+    if modality != "video":
+        yield from group_and_batch_mm_kwargs(
+            items, device=device, pin_memory=pin_memory
+        )
+        return
+
+    for item in items:
+        yield next(
+            group_and_batch_mm_kwargs([item], device=device, pin_memory=pin_memory)
+        )
+
+
+def _embeds_nbytes(embeds: object) -> int:
+    """Bytes one cached encoder output holds; unknown shapes count as zero."""
+    if isinstance(embeds, torch.Tensor):
+        return embeds.numel() * embeds.element_size()
+    if isinstance(embeds, (list, tuple)):
+        return sum(_embeds_nbytes(item) for item in embeds)
+    return 0
