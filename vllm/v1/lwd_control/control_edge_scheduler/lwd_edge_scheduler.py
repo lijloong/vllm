@@ -1219,9 +1219,9 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             )
 
     def _lwd_validate_mm_request(self, request: Request) -> None:
-        """Multimodal allowlist: image only (the merge/mrope chain is
-        implemented with image semantics; other modalities are unadapted,
-        silently letting them through would compute wrongly); reject EVS
+        """Multimodal allowlist: image and video (the merge/mrope chain and
+        the media hash cover both; other modalities are unadapted, silently
+        letting them through would compute wrongly); reject EVS
         (multimodal pruning)."""
         if not request.mm_features:
             return
@@ -1229,12 +1229,12 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             {
                 feature.modality
                 for feature in request.mm_features
-                if feature.modality not in ("image", "prompt_embeds")
+                if feature.modality not in ("image", "video", "prompt_embeds")
             }
         )
         if unsupported_mm:
             raise ValueError(
-                f"[LWD] prefill-only mode supports image-only "
+                f"[LWD] prefill-only mode supports image and video "
                 f"multimodal requests; got modality "
                 f"{', '.join(unsupported_mm)} "
                 f"(request {request.request_id})"

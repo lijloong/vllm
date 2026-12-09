@@ -6,6 +6,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import SamplingParams
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
@@ -55,3 +60,48 @@ def test_encoder_passthrough_matches_native_unpacking() -> None:
     assert new_encoder_compute_budget == 1024
     assert external_load_encoder_input == []
     assert duplicate_encoder_inputs == []
+
+
+def _mm_request_with(modality: str) -> Request:
+    return Request(
+        f"{modality}-req",
+        prompt_token_ids=[1] * 16,
+        sampling_params=SamplingParams(max_tokens=16),
+        pooling_params=None,
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality=modality,
+                identifier=f"{modality}-hash",
+                mm_position=PlaceholderRange(offset=0, length=8),
+            )
+        ],
+    )
+
+
+def _mm_scheduler(pruning_rate: float = 0.0) -> LwdEdgeScheduler:
+    scheduler = object.__new__(LwdEdgeScheduler)
+    scheduler.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            multimodal_config=MultiModalConfig(video_pruning_rate=pruning_rate)
+        )
+    )
+    return scheduler
+
+
+def test_mm_allowlist_accepts_video_and_rejects_audio() -> None:
+    """Video carries its own media hash and mrope path; audio is unadapted."""
+    scheduler = _mm_scheduler()
+
+    scheduler._lwd_validate_mm_request(_mm_request_with("image"))
+    scheduler._lwd_validate_mm_request(_mm_request_with("video"))
+
+    with pytest.raises(ValueError, match="image and video"):
+        scheduler._lwd_validate_mm_request(_mm_request_with("audio"))
+
+
+def test_mm_pruning_is_still_rejected_for_video() -> None:
+    scheduler = _mm_scheduler(pruning_rate=0.5)
+
+    with pytest.raises(ValueError, match="pruning"):
+        scheduler._lwd_validate_mm_request(_mm_request_with("video"))

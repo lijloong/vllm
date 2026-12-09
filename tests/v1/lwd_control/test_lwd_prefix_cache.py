@@ -26,8 +26,10 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
+    MM_ABI_VERSION,
     mm_abi_header_value,
     negotiate_lwd_protocol,
+    validate_mm_abi_header,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     DIGEST_SIZE,
@@ -42,8 +44,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     HEADER_REQUEST_ID,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
+    LwdPrefixHasher,
     LwdPrefixManifest,
     LwdProbeResult,
+    encode_digest,
 )
 
 
@@ -520,3 +524,38 @@ def test_ready_replay_start_is_not_reduced_when_window_is_loaded() -> None:
     )
 
     assert engine._lwd_prefix_replay_start(SimpleNamespace(), 512) == 512
+
+
+class _MediaItem:
+    def __init__(self, modality: str, digest: bytes, offset: int, length: int) -> None:
+        self.modality = modality
+        self.digest = digest
+        self.offset = offset
+        self.length = length
+
+
+def test_media_manifest_hashes_video_items() -> None:
+    """Video media must reach the hash chain and stay distinct from image."""
+    hasher = LwdPrefixHasher(
+        b"k" * 16, 4, processor_fingerprint=bytes(DIGEST_SIZE)
+    )
+    tokens = list(range(16))
+    digest = bytes(range(DIGEST_SIZE))
+
+    image = hasher.build_manifest("r", tokens, [_MediaItem("image", digest, 0, 8)])
+    video = hasher.build_manifest("r", tokens, [_MediaItem("video", digest, 0, 8)])
+
+    assert image.full_block_hashes != video.full_block_hashes
+
+    with pytest.raises(ValueError, match="unsupported media modality"):
+        hasher.build_manifest("r", tokens, [_MediaItem("audio", digest, 0, 8)])
+
+
+def test_mm_abi_version_is_video_capable() -> None:
+    """An mm1 peer must be rejected, not silently accepted as image-only."""
+    encoded = encode_digest(bytes(DIGEST_SIZE))
+
+    assert MM_ABI_VERSION == "mm2"
+    assert validate_mm_abi_header(f"{MM_ABI_VERSION}:{encoded}") == f"mm2:{encoded}"
+    with pytest.raises(ValueError, match="mm2"):
+        validate_mm_abi_header(f"mm1:{encoded}")

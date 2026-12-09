@@ -63,9 +63,9 @@ _MEDIA_BLOCK_DOMAIN = b"\x04"
 _MEDIA_TAIL_BLOCK_DOMAIN = b"\x05"
 _UINT32 = struct.Struct(">I")
 
-# Multimodal ABI modality IDs: image=1; audio/video are reserved for later.
+# Multimodal ABI modality IDs: image=1, video=2; audio is reserved for later.
 # This mapping must not change at runtime.
-_MODALITY_IDS = MappingProxyType({"image": 1})
+_MODALITY_IDS = MappingProxyType({"image": 1, "video": 2})
 
 
 class _MediaItem(Protocol):

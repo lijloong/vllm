@@ -199,7 +199,7 @@ class LwdEdgeProbeManager:
                 length=feature.mm_position.length,
             )
             for feature in getattr(request, "mm_features", ())
-            if feature.modality == "image"
+            if feature.modality in ("image", "video")
         )
 
     def _visible_targets(self, edge_id: int) -> tuple[LwdConnectionId, ...]:
