@@ -30,7 +30,7 @@ compatible with HuggingFace weights."""
 import math
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from functools import partial
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Annotated, Any, Literal, Protocol, TypeAlias
 
 import numpy as np
 import torch
@@ -207,6 +207,22 @@ class Glm4vVideoEmbeddingInputs(TensorSchema):
 
 
 Glm4vVideoInputs: TypeAlias = Glm4vVideoPixelInputs | Glm4vVideoEmbeddingInputs
+
+
+class GlmGridVisionConfig(Protocol):
+    spatial_merge_size: int
+
+
+class GlmGridConfig(Protocol):
+    """Config surface the M-RoPE grid walk reads.
+
+    GLM-4.1V/4.6V, GLM-OCR and GLM-5.3-Flash ship different wrapper config
+    classes, so the static M-RoPE helpers take the narrow surface they need
+    instead of one concrete config class.
+    """
+
+    vision_config: GlmGridVisionConfig
+
 
 # ==== Vision Encoder ==== #
 
@@ -2234,8 +2250,15 @@ class Glm4vForConditionalGeneration(
     def iter_mm_grid_thw(
         self, mm_features: list[MultiModalFeatureSpec]
     ) -> Iterator[tuple[int, int, int, int]]:
-        hf_config = self.config
-        spatial_merge_size = hf_config.vision_config.spatial_merge_size
+        return self._iter_mm_grid_thw(mm_features, self.config)
+
+    @classmethod
+    def _iter_mm_grid_thw(
+        cls,
+        mm_features: list[MultiModalFeatureSpec],
+        config: GlmGridConfig,
+    ) -> Iterator[tuple[int, int, int, int]]:
+        spatial_merge_size = config.vision_config.spatial_merge_size
         for mm_feature in sorted(mm_features, key=lambda f: f.mm_position.offset):
             embed_ranges = mm_feature.mm_position.extract_embeds_range()
             if mm_feature.modality == "image":
@@ -2278,6 +2301,19 @@ class Glm4vForConditionalGeneration(
         input_tokens: list[int],
         mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
+        return self._get_mrope_input_positions(
+            input_tokens=input_tokens,
+            mm_features=mm_features,
+            config=self.config,
+        )
+
+    @classmethod
+    def _get_mrope_input_positions(
+        cls,
+        input_tokens: list[int],
+        mm_features: list[MultiModalFeatureSpec],
+        config: GlmGridConfig,
+    ) -> tuple[torch.Tensor, int]:
         llm_pos_ids_list: list = []
         st = 0
         for (
@@ -2285,7 +2321,7 @@ class Glm4vForConditionalGeneration(
             llm_grid_t,
             llm_grid_h,
             llm_grid_w,
-        ) in self.iter_mm_grid_thw(mm_features):
+        ) in cls._iter_mm_grid_thw(mm_features, config):
             text_len = offset - st
             st_idx = llm_pos_ids_list[-1].max() + 1 if len(llm_pos_ids_list) > 0 else 0
             llm_pos_ids_list.append(
