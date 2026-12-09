@@ -1,0 +1,120 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Edge multimodal encoder cache: video budgeting and byte eviction.
+
+A video spans thousands of vision tokens, so the edge encodes video items one
+at a time instead of packing a multi-video batch into one forward, and evicts
+by bytes instead of entry count.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from vllm.multimodal.inputs import (
+    MultiModalFeatureSpec,
+    MultiModalFieldConfig,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    PlaceholderRange,
+)
+from vllm.v1.core.sched.output import LwdEmbedBatch
+from vllm.v1.worker.lwd_edge import lwd_edge_mm_cache
+from vllm.v1.worker.lwd_edge.lwd_edge_mm_cache import LwdEdgeMmCache
+
+DEVICE = torch.device("cpu")
+
+
+class _RecordingEncoder(torch.nn.Module):
+    """Encoder stand-in that records how many items each forward received."""
+
+    def __init__(self, tokens_per_item: int) -> None:
+        super().__init__()
+        self.tokens_per_item = tokens_per_item
+        self.calls: list[int] = []
+
+    def embed_multimodal(self, **kwargs: object) -> list[torch.Tensor]:
+        batch = next(iter(kwargs.values()))
+        assert isinstance(batch, torch.Tensor)
+        num_items = batch.shape[0]
+        self.calls.append(num_items)
+        return [
+            torch.zeros(self.tokens_per_item, dtype=torch.float32)
+            for _ in range(num_items)
+        ]
+
+
+def _feature(
+    modality: str, identifier: str, offset: int, length: int
+) -> MultiModalFeatureSpec:
+    field_name = "pixel_values_videos" if modality == "video" else "pixel_values"
+    return MultiModalFeatureSpec(
+        data=MultiModalKwargsItem(
+            {
+                field_name: MultiModalFieldElem(
+                    data=torch.zeros(1, 4),
+                    field=MultiModalFieldConfig.batched(modality).field,
+                )
+            }
+        ),
+        modality=modality,
+        identifier=identifier,
+        mm_position=PlaceholderRange(offset=offset, length=length),
+    )
+
+
+def _batch() -> LwdEmbedBatch:
+    return LwdEmbedBatch(
+        req_ids=["r"],
+        token_ids=[list(range(16))],
+        prompt_offsets=[0],
+    )
+
+
+def test_video_items_are_encoded_one_at_a_time() -> None:
+    cache = LwdEdgeMmCache()
+    cache.register(
+        "r",
+        [
+            _feature("image", "img-0", 0, 4),
+            _feature("image", "img-1", 4, 4),
+            _feature("video", "vid-0", 8, 4),
+            _feature("video", "vid-1", 12, 4),
+        ],
+    )
+    encoder = _RecordingEncoder(tokens_per_item=4)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert encoder.calls == [2, 1, 1]
+    assert sorted(cache._hash_embeds) == ["img-0", "img-1", "vid-0", "vid-1"]
+
+
+def test_eviction_follows_the_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two 32-byte outputs against a 40-byte budget: the older entry goes.
+    monkeypatch.setattr(lwd_edge_mm_cache, "_LWD_MM_HASH_CACHE_MAX_BYTES", 40)
+    cache = LwdEdgeMmCache()
+    cache.register("r", [_feature("image", "a", 0, 4), _feature("image", "b", 4, 4)])
+    encoder = _RecordingEncoder(tokens_per_item=8)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert sorted(cache._hash_embeds) == ["b"]
+    with pytest.raises(RuntimeError, match="mm embeds missing"):
+        cache.encoder_outputs("r", 0, 16)
+
+
+def test_item_larger_than_the_budget_survives(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lwd_edge_mm_cache, "_LWD_MM_HASH_CACHE_MAX_BYTES", 8)
+    cache = LwdEdgeMmCache()
+    cache.register("r", [_feature("video", "vid-0", 0, 4)])
+    encoder = _RecordingEncoder(tokens_per_item=64)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert sorted(cache._hash_embeds) == ["vid-0"]
