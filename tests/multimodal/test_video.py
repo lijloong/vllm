@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import base64
+import io
 import itertools
 import subprocess
 import sys
@@ -13,11 +15,17 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from PIL import Image
 from transformers import AutoVideoProcessor, Qwen3VLVideoProcessor
 from transformers.video_utils import VideoMetadata
 
 from vllm.assets.base import get_vllm_public_assets
 from vllm.models.minimax_m3.common.mm_preprocess import MiniMaxM3VideoBackend
+from vllm.multimodal.lwd_video_frames import (
+    LwdFrameSamplingPolicy,
+    lwd_sample_video_frames,
+    lwd_video_to_image_parts,
+)
 from vllm.multimodal.video import (
     PYNVVIDEOCODEC_VIDEO_BACKEND,
     VIDEO_LOADER_REGISTRY,
@@ -2383,3 +2391,55 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
     assert metadata["do_sample_frames"] is False
     for frame, idx in zip(frames, [0, 15, 30, 45]):
         assert abs(round(float(np.asarray(frame).mean())) - idx) <= 1
+
+
+def test_lwd_video_to_image_parts_samples_uniform_frames(tmp_path):
+    """The LWD video baseline posts one image per uniformly sampled frame."""
+    path = _write_gray_video(tmp_path, total_frames=20, fps=5)
+
+    parts = lwd_video_to_image_parts(
+        path.read_bytes(), LwdFrameSamplingPolicy(num_frames=5)
+    )
+
+    assert len(parts) == 5
+    for part, expected_idx in zip(parts, [0, 4, 9, 14, 19]):
+        assert part["type"] == "image_url"
+        prefix, _, payload = part["image_url"]["url"].partition(",")
+        assert prefix == "data:image/jpeg;base64"
+        frame = np.asarray(Image.open(io.BytesIO(base64.b64decode(payload))))
+        assert frame.shape[:2] == (32, 32)
+        # mp4v and JPEG are lossy, but a flat gray level still names its frame.
+        assert abs(round(float(frame.mean())) - expected_idx) <= 1
+
+
+def test_lwd_sampled_frames_respect_pixel_budget(tmp_path):
+    """``max_pixels`` bounds the vision tokens every frame costs as an image."""
+    path = _write_gray_video(tmp_path, total_frames=8, fps=4)
+
+    frames = lwd_sample_video_frames(
+        path.read_bytes(), LwdFrameSamplingPolicy(num_frames=2, max_pixels=256)
+    )
+
+    assert frames.shape == (2, 16, 16, 3)
+
+
+def test_lwd_num_frames_is_an_upper_bound(tmp_path):
+    path = _write_gray_video(tmp_path, total_frames=3, fps=4)
+
+    frames = lwd_sample_video_frames(
+        path.read_bytes(), LwdFrameSamplingPolicy(num_frames=8)
+    )
+
+    assert frames.shape[0] == 3
+
+
+def test_lwd_policy_rejects_invalid_bounds():
+    with pytest.raises(ValueError, match="num_frames"):
+        LwdFrameSamplingPolicy(num_frames=0)
+    with pytest.raises(ValueError, match="max_pixels"):
+        LwdFrameSamplingPolicy(max_pixels=0)
+
+
+def test_lwd_invalid_video_bytes_fail_fast():
+    with pytest.raises(ValueError, match="Could not open video stream"):
+        lwd_sample_video_frames(b"not-a-video", LwdFrameSamplingPolicy(num_frames=2))
