@@ -72,6 +72,7 @@ from vllm.v1.lwd_control.lwd_model.lwd_model_family import (
     LwdModelFamily,
     lwd_select_model_family,
 )
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -131,6 +132,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             kwargs["vllm_config"] = lwd_edge_scheduler_config(kwargs["vllm_config"])
         super().__init__(*args, **kwargs)
         self._lwd_prefix_hash_block_size = 0
+        self._lwd_prefix_hits: dict[str, int] = {}
         self._lwd_pending_refills: deque[SchedulerOutput] = deque()
         self._lwd_announced_refills: set[tuple[LwdConnectionId, int]] = set()
         # Injected by the engine once every cloud accepted the handshake.
@@ -692,6 +694,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     request_id,
                     sampled_token_ids,
                     finish_reason=finish_reason,
+                    prefill_stats=self._lwd_take_prefill_stats(request),
                 )
             )
             if finished_now:
@@ -892,6 +895,8 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         request.num_computed_tokens = start
         if 0 <= replay_start < hit_tokens:
             request.replay_start = replay_start
+        if hit_tokens > 0:
+            self._lwd_prefix_hits[request.request_id] = hit_tokens
         return True
 
     def lwd_edge_cancel_admission(self, request_id: str) -> None:
@@ -1192,9 +1197,28 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             return False
         return True
 
+    def _lwd_take_prefill_stats(self, request: Request) -> PrefillStats | None:
+        """Report the cloud's reserved prefix as cached prompt tokens.
+
+        The edge owns no KV cache, so the API server's usage counters stay
+        at zero unless the reservation is surfaced here. The hit is
+        reported once, on the request's first delivered output.
+        """
+        hit_tokens = self._lwd_prefix_hits.pop(request.request_id, 0)
+        if hit_tokens <= 0:
+            return None
+        stats = PrefillStats()
+        stats.set(
+            num_prompt_tokens=request.num_prompt_tokens,
+            num_local_cached_tokens=0,
+            num_external_cached_tokens=hit_tokens,
+        )
+        return stats
+
     def _lwd_settle_request(self, request_id: str) -> None:
         """Drop all request state on finish/abort. Send watermarks alone
         release pending batches after the first token."""
+        self._lwd_prefix_hits.pop(request_id, None)
         account = self._lwd_account_of(request_id)
         if account is None:
             return
