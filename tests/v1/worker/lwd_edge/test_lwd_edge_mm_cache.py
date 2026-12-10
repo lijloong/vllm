@@ -73,7 +73,7 @@ def _batch() -> LwdEmbedBatch:
 
 
 def test_video_items_are_encoded_one_at_a_time() -> None:
-    cache = LwdEdgeMmCache()
+    cache = LwdEdgeMmCache(encoder_token_budget=8192)
     cache.register(
         "r",
         [
@@ -96,7 +96,7 @@ def test_eviction_follows_the_byte_budget(
 ) -> None:
     # Two 32-byte outputs against a 40-byte budget: the older entry goes.
     monkeypatch.setattr(lwd_edge_mm_cache, "_LWD_MM_HASH_CACHE_MAX_BYTES", 40)
-    cache = LwdEdgeMmCache()
+    cache = LwdEdgeMmCache(encoder_token_budget=8192)
     cache.register("r", [_feature("image", "a", 0, 4), _feature("image", "b", 4, 4)])
     encoder = _RecordingEncoder(tokens_per_item=8)
 
@@ -111,7 +111,7 @@ def test_item_larger_than_the_budget_survives(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(lwd_edge_mm_cache, "_LWD_MM_HASH_CACHE_MAX_BYTES", 8)
-    cache = LwdEdgeMmCache()
+    cache = LwdEdgeMmCache(encoder_token_budget=8192)
     cache.register("r", [_feature("video", "vid-0", 0, 4)])
     encoder = _RecordingEncoder(tokens_per_item=64)
 
@@ -122,7 +122,7 @@ def test_item_larger_than_the_budget_survives(
 
 def test_second_encode_is_a_cache_hit() -> None:
     """A repeated feature must not re-run the encoder."""
-    cache = LwdEdgeMmCache()
+    cache = LwdEdgeMmCache(encoder_token_budget=8192)
     cache.register("r", [_feature("video", "vid-0", 0, 4)])
     encoder = _RecordingEncoder(tokens_per_item=4)
 
@@ -146,7 +146,7 @@ def test_length_mismatch_guard_logs_and_returns_no_rows(
             errors.append(fmt % args if args else fmt)
 
     monkeypatch.setattr(lwd_edge_mm_cache, "lwd_logger", _RecordingLogger())
-    cache = LwdEdgeMmCache()
+    cache = LwdEdgeMmCache(encoder_token_budget=8192)
     cache.register("r", [_feature("video", "vid-0", 0, 4)])
     encoder = _RecordingEncoder(tokens_per_item=4)
     batch = LwdEmbedBatch(req_ids=["r"], token_ids=[list(range(16))], prompt_offsets=[])
@@ -158,3 +158,45 @@ def test_length_mismatch_guard_logs_and_returns_no_rows(
     assert encoder.calls == []
     assert len(errors) == 1
     assert "embedded as text" in errors[0]
+
+
+def test_images_are_split_by_the_encoder_token_budget() -> None:
+    """One encoder forward must stay within the per-forward token budget."""
+    cache = LwdEdgeMmCache(encoder_token_budget=8)
+    cache.register("r", [_feature("image", f"img-{i}", i * 4, 4) for i in range(4)])
+    encoder = _RecordingEncoder(tokens_per_item=4)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert encoder.calls == [2, 2]
+    assert sorted(cache._hash_embeds) == ["img-0", "img-1", "img-2", "img-3"]
+
+
+def test_oversized_item_is_encoded_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An item above the budget cannot be split, so it gets its own forward."""
+    warnings: list[str] = []
+
+    class _RecordingLogger:
+        def debug(self, fmt: str, *args: object) -> None:
+            pass
+
+        def warning(self, fmt: str, *args: object) -> None:
+            warnings.append(fmt % args if args else fmt)
+
+        def error(self, fmt: str, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(lwd_edge_mm_cache, "lwd_logger", _RecordingLogger())
+    cache = LwdEdgeMmCache(encoder_token_budget=4)
+    cache.register(
+        "r",
+        [_feature("image", "big", 0, 16), _feature("image", "small", 16, 4)],
+    )
+    encoder = _RecordingEncoder(tokens_per_item=4)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert encoder.calls == [1, 1]
+    assert any("above the per-forward budget" in line for line in warnings)

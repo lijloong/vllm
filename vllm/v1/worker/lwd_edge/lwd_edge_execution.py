@@ -81,7 +81,11 @@ class LwdEdgeExecutionMixin:
             and lwd_config.topology.deployment.data_plane_comm == "host"
         )
         self._lwd_staging_rings: dict[str, LwdPinnedStaging] = {}
-        self.mm_cache = LwdEdgeMmCache()
+        self.mm_cache = LwdEdgeMmCache(
+            encoder_token_budget=(
+                self.vllm_config.scheduler_config.max_num_encoder_input_tokens
+            )
+        )
         self.tid2eid_tables: list[torch.Tensor] = []
         self._lwd_up_send_inflight: dict[
             ConnectionId, deque[tuple[int, LwdTransferFuture]]

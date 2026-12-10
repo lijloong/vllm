@@ -12,7 +12,7 @@
 | `control_edge_scheduler/lwd_edge_probe.py` | probe 的媒体项收录 image + video（排除 `prompt_embeds`） |
 | `control_edge_scheduler/lwd_edge_scheduler.py` | 白名单放行 `video`；EVS 剪枝仍拒绝 |
 | `lwd_comm/lwd_mm_identity.py` | 指纹覆盖视频处理器类/配置与解码库；`MM_ABI_VERSION` 升为 `mm2` |
-| `worker/lwd_edge/lwd_edge_mm_cache.py` | 视频逐条编码（图片仍合批）；编码缓存按字节预算（1 GiB） |
+| `worker/lwd_edge/lwd_edge_mm_cache.py` | 视频逐条编码；图片按 vision token 预算分批（预算 = `scheduler_config.max_num_encoder_input_tokens`）；编码缓存按字节预算（1 GiB） |
 | `control_edge_scheduler/lwd_edge_scheduler.py` | 云侧预留前缀上报为 `prefill_stats`，客户端 `cached_tokens` 反映真实命中 |
 
 ## 抽帧模块定位
@@ -73,8 +73,7 @@ Qwen3.6/3.8 走 `Qwen3VLVideoBackend`，GLM-5.3-Flash 走 `Glm5NextVideoBackend`
 - **EVS（`--video-pruning-rate`）不支持**：边侧缺剪枝后的 M-RoPE 重算；GLM 本身也没有
   剪枝实现（只有 `is_multimodal_pruning_enabled` 标志），打开只会关掉 encoder CUDA
   graph 而不省 token。LWD 侧显式拒绝。
-- **边侧没有 encoder budget**：只有"视频逐条编码 + 1 GiB 字节缓存"，没有每批 vision
-  token 上限与背压；多视频并发时峰值靠逐条编码兜底。
+- **边侧 encoder budget 只有算力侧**：每次 forward 的 vision token 有上限（`max_num_encoder_input_tokens`），超预算的单条目单独编码并告警；**跨 chunk 窗口的准入/背压仍然没有**——预算超了不会推迟，直接编，多视频并发时峰值仍靠逐条编码兜底。
 - **audio / audio-in-video 不支持**：三个模型都没有 audio 分支。
 - **`gather_chunk` 长度守卫是存量静默返回**：`prompt_offsets` 与 `req_ids` 不齐时会返回
   空的多模态行（占位符被当文本 embedding），现在只打 ERROR 日志，未改行为。

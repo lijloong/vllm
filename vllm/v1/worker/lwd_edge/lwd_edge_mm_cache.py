@@ -40,7 +40,8 @@ _LWD_MM_HASH_CACHE_MAX_BYTES = 1 << 30
 class LwdEdgeMmCache:
     """Per-request MM feature bookkeeping + hash-shared encoder outputs."""
 
-    def __init__(self) -> None:
+    def __init__(self, encoder_token_budget: int) -> None:
+        self._encoder_token_budget = encoder_token_budget
         self._features: dict[str, list[MultiModalFeatureSpec]] = {}
         self._hash_embeds: dict[str, object] = {}
         self._hash_embed_sizes: dict[str, int] = {}
@@ -131,23 +132,30 @@ class LwdEdgeMmCache:
 
         outputs: list[object] = []
         for modality, group in groupby(missing_features, key=lambda f: f.modality):
-            items = [
-                (modality, feature.data)
-                for feature in group
-                if feature.data is not None
-            ]
-            for batch_modality, num_items, mm_kwargs_batch in _iter_encode_batches(
-                modality,
-                items,
-                device=device,
-                pin_memory=pin_memory,
+            for chunk in _split_by_token_budget(
+                list(group), self._encoder_token_budget
             ):
-                batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
-                assert len(batch_outputs) == num_items, (
-                    f"encoder outputs {len(batch_outputs)} != items {num_items} "
-                    f"(modality={batch_modality})"
-                )
-                outputs.extend(batch_outputs)
+                items = [
+                    (modality, feature.data)
+                    for feature in chunk
+                    if feature.data is not None
+                ]
+                for (
+                    batch_modality,
+                    num_items,
+                    mm_kwargs_batch,
+                ) in _iter_encode_batches(
+                    modality,
+                    items,
+                    device=device,
+                    pin_memory=pin_memory,
+                ):
+                    batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
+                    assert len(batch_outputs) == num_items, (
+                        f"encoder outputs {len(batch_outputs)} != items "
+                        f"{num_items} (modality={batch_modality})"
+                    )
+                    outputs.extend(batch_outputs)
         assert len(outputs) == len(missing_features), (
             f"encoder outputs {len(outputs)} != "
             f"missing features {len(missing_features)}"
@@ -288,6 +296,36 @@ class LwdEdgeMmCache:
                 self.release_request(req_id)
             req_start += n
         return mm_embeds, is_mm
+
+
+def _split_by_token_budget(
+    features: list[MultiModalFeatureSpec], budget: int
+) -> Iterator[list[MultiModalFeatureSpec]]:
+    """Group features so one encoder forward stays within ``budget``.
+
+    A single item larger than the budget still goes alone: the encoder
+    cannot split one video, and native vLLM sizes its budget the same way
+    (``max(max_num_encoder_input_tokens, max_tokens_per_mm_item)``).
+    """
+    batch: list[MultiModalFeatureSpec] = []
+    tokens = 0
+    for feature in features:
+        item_tokens = feature.mm_position.get_num_embeds()
+        if item_tokens > budget:
+            lwd_logger.warning(
+                "[LWD] mm item %s needs %d vision tokens, above the "
+                "per-forward budget %d; encoding it alone",
+                feature.identifier,
+                item_tokens,
+                budget,
+            )
+        if batch and tokens + item_tokens > budget:
+            yield batch
+            batch, tokens = [], 0
+        batch.append(feature)
+        tokens += item_tokens
+    if batch:
+        yield batch
 
 
 def _iter_encode_batches(

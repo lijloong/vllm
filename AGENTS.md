@@ -54,7 +54,7 @@ LWD (Layerwise Disaggregated) 是基于 vLLM v1 引擎的边云分布式推理�
 - `limit_per_prompt` / `media_io_kwargs` / `mm_processor_kwargs` / `video_pruning_rate` 都在 MM-ABI 指纹里 (`lwd_comm/lwd_mm_identity.py`), 边云必须一致, 否则多模态请求被拒; ABI 版本为 `mm2`, 边云必须同版本.
 - 边侧没有 KV 缓存: 云侧前缀命中靠 prefix READY 记录的 `hit_tokens` 上报成 `prefill_stats`, 客户端 `cached_tokens` 才有值; 命中数是 LWD 哈希块大小的整数倍, prompt 短于一个块不可能命中.
 - `vllm/multimodal/lwd_video_frames.py` 只是客户端/对照基线工具, 没有任何 LWD 生产接线; 原生视频请求不经过它.
-- 未支持: EVS (`--video-pruning-rate` 显式拒绝; GLM 无剪枝实现), 边侧 encoder budget (只有视频逐条编码 + 1 GiB 字节缓存), audio.
+- 未支持: EVS (`--video-pruning-rate` 显式拒绝; GLM 无剪枝实现), 边侧 encoder 的准入/背压 (只有每次 forward 的 vision token 上限 + 视频逐条编码 + 1 GiB 字节缓存), audio.
 
 ## LWD 命名约定 (团队规范 7.5 的细化)
 
