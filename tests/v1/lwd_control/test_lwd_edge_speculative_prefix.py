@@ -74,6 +74,10 @@ def _engine(**coordination: object) -> tuple[LwdEdgeEngineCore, Mock, Mock, Mock
     engine._lwd_clouds = {CID: object()}  # the probe's DP is adopted
     engine._lwd_admit_and_notify = Mock()
     engine._lwd_enqueue_request = Mock()
+    scheduler = object.__new__(LwdEdgeScheduler)
+    scheduler._lwd_prefix_hash_block_size = 0
+    scheduler._lwd_prefix_hits = {}
+    engine.scheduler = scheduler
     control = object.__new__(LwdEdgePrefixControl)
     control._engine = engine
     control._pending = {}
@@ -283,3 +287,65 @@ def test_abort_drops_a_deferred_refill() -> None:
 
     assert scheduler._lwd_deferred_refills == {}
     scheduler.lwd_edge_build_refill.assert_not_called()
+
+
+def test_speculative_request_reports_the_cloud_hit_at_ready() -> None:
+    """A probe-hit request runs before READY, so READY only settles it.
+
+    Without recording the hit, the most common prefix-hit path keeps
+    reporting cached_tokens=0: the probe hit is recorded at admission and
+    READY overwrites it with the cloud's authoritative value.
+    """
+    engine, control, _, _ = _engine()
+    request = _request()
+
+    engine._lwd_add_request_after_probe(request, _completion())
+
+    assert request.lwd_speculative_prefix is True
+    assert engine.scheduler._lwd_prefix_hits == {"r": HIT}
+
+    control._pending = {"r": (request, Mock())}
+    assert control.handle_client_request(
+        EngineCoreRequestType.WAKEUP, LwdPrefixReadyNotify("r", HIT - 640, 7)
+    )
+
+    stats = engine.scheduler._lwd_take_prefill_stats(request)
+    assert stats is not None
+    assert stats.num_cached_tokens == HIT - 640
+
+
+def test_ready_after_the_first_output_cannot_report_the_hit() -> None:
+    """prefill_stats is read on the request's first output only."""
+    engine, control, _, _ = _engine()
+    request = _request()
+    engine._lwd_add_request_after_probe(request, _completion())
+
+    # The first delivered output consumes the recorded hit.
+    assert engine.scheduler._lwd_take_prefill_stats(request) is not None
+
+    control._pending = {"r": (request, Mock())}
+    assert control.handle_client_request(
+        EngineCoreRequestType.WAKEUP, LwdPrefixReadyNotify("r", HIT, 7)
+    )
+
+    assert engine.scheduler._lwd_take_prefill_stats(request) is None
+
+
+def test_out_of_range_ready_hit_keeps_the_probe_hit() -> None:
+    """A bogus cloud hit must not reach the usage counters.
+
+    PrefillStats asserts cached <= prompt, so recording an out-of-range hit
+    would blow up the request's first output delivery.
+    """
+    engine, control, _, _ = _engine()
+    request = _request()
+    engine._lwd_add_request_after_probe(request, _completion())
+
+    control._pending = {"r": (request, Mock())}
+    assert control.handle_client_request(
+        EngineCoreRequestType.WAKEUP, LwdPrefixReadyNotify("r", PROMPT + 1, 7)
+    )
+
+    stats = engine.scheduler._lwd_take_prefill_stats(request)
+    assert stats is not None
+    assert stats.num_cached_tokens == HIT

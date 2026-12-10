@@ -7,14 +7,20 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import FinishReason
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
     LwdEdgeScheduler,
+)
+from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
+    LWD_NOT_FINISHED,
+    LwdC2eNotify,
 )
 from vllm.v1.request import Request
 
@@ -105,3 +111,107 @@ def test_mm_pruning_is_still_rejected_for_video() -> None:
 
     with pytest.raises(ValueError, match="pruning"):
         scheduler._lwd_validate_mm_request(_mm_request_with("video"))
+
+
+def _prefix_scheduler() -> LwdEdgeScheduler:
+    scheduler = object.__new__(LwdEdgeScheduler)
+    scheduler._lwd_prefix_hash_block_size = 0
+    scheduler._lwd_prefix_hits = {}
+    return scheduler
+
+
+def _prefix_request() -> Request:
+    return Request(
+        "hit-req",
+        prompt_token_ids=[1] * 64,
+        sampling_params=SamplingParams(max_tokens=8),
+        pooling_params=None,
+    )
+
+
+def test_prefix_hit_is_reported_as_cached_tokens() -> None:
+    """The cloud's reserved prefix must reach the client usage counters.
+
+    The edge owns no KV cache, so without this the API server reports
+    cached_tokens=0 for every request that reused the cloud's prefix.
+    """
+    scheduler = _prefix_scheduler()
+    request = _prefix_request()
+
+    assert scheduler.lwd_edge_prefix_ready(request, 32)
+    stats = scheduler._lwd_take_prefill_stats(request)
+
+    assert stats is not None
+    assert stats.num_prompt_tokens == 64
+    assert stats.num_cached_tokens == 32
+    assert stats.num_computed_tokens == 32
+    # Reported once: later outputs of the same request carry no stats.
+    assert scheduler._lwd_take_prefill_stats(request) is None
+
+
+def test_no_prefix_hit_reports_no_prefill_stats() -> None:
+    scheduler = _prefix_scheduler()
+    request = _prefix_request()
+
+    assert scheduler.lwd_edge_prefix_ready(request, 0)
+    assert scheduler._lwd_take_prefill_stats(request) is None
+
+
+def test_settle_drops_a_pending_prefix_hit() -> None:
+    """An aborted request must not leak its recorded hit."""
+    scheduler = _prefix_scheduler()
+    scheduler._lwd_dp_of_settling = lambda _request_id: None
+    request = _prefix_request()
+    assert scheduler.lwd_edge_prefix_ready(request, 32)
+
+    scheduler._lwd_settle_request(request.request_id)
+
+    assert scheduler._lwd_prefix_hits == {}
+
+
+def _delivery_scheduler(request: Request) -> LwdEdgeScheduler:
+    scheduler = _prefix_scheduler()
+    scheduler.requests = {request.request_id: request}
+    scheduler._lwd_account_of = lambda _request_id: None
+    scheduler.finish_requests = Mock()
+    scheduler.vllm_config = None
+    scheduler.lwd_on_tokens = None
+    scheduler.lwd_on_finish = None
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    ("sampled_tokens", "finish_code", "expected_reason"),
+    [
+        ([7], int(FinishReason.STOP), FinishReason.STOP),
+        ([], LWD_NOT_FINISHED, FinishReason.ERROR),
+    ],
+)
+def test_first_output_that_finishes_keeps_prefix_stats(
+    sampled_tokens: list[int],
+    finish_code: int,
+    expected_reason: FinishReason,
+) -> None:
+    """Settling a finished request drops its hit before output assembly."""
+    request = _prefix_request()
+    scheduler = _delivery_scheduler(request)
+    assert scheduler.lwd_edge_prefix_ready(request, 32)
+    notify = LwdC2eNotify(
+        hidden_num_elements=1,
+        top_id_ths=[[0]],
+        num_accepted_tokens=[1],
+        req_ids=[request.request_id],
+        finish_reasons=[finish_code],
+    )
+
+    outputs, finished = scheduler._lwd_deliver_unembed(
+        notify, {request.request_id: sampled_tokens}
+    )
+
+    output = outputs[request.client_index][0]
+    assert output.finish_reason == expected_reason
+    assert output.prefill_stats is not None
+    assert output.prefill_stats.num_cached_tokens == 32
+    assert finished == {request.client_index: {request.request_id}}
+    scheduler.finish_requests.assert_called_once()
+    assert scheduler._lwd_prefix_hits == {}
