@@ -2394,7 +2394,7 @@ def test_clef_omni_backend_samples_reference_frames(tmp_path):
 
 
 def test_lwd_video_to_image_parts_samples_uniform_frames(tmp_path):
-    """The LWD video baseline posts one image per uniformly sampled frame."""
+    """The client-side baseline helper builds one image per sampled frame."""
     path = _write_gray_video(tmp_path, total_frames=20, fps=5)
 
     parts = lwd_video_to_image_parts(

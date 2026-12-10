@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Video-to-images sampling for the LWD video baseline.
+"""Client-side video-to-images sampling for LWD comparison baselines.
 
-The LWD edge-cloud link only carries image media, so a video reaches the edge
-service and is posted as an ordinary multi-image request. Sampling happens here
-— outside the engine — so the edge-cloud media hashing and MM-ABI fingerprint
-stay exactly as they are for images. ``LwdFrameSamplingPolicy`` is the whole
-knob set of that conversion and belongs in the request log: it decides how many
-vision tokens the request costs.
+The LWD edge-cloud link natively carries video media. This module is not wired
+into the engine, API server or edge scheduler: callers own the conversion and
+use these helpers to build an image-only request for token and quality
+comparisons against the native video path. Sampling stays outside the engine,
+so the resulting request follows the ordinary image hashing and MM-ABI path.
+``LwdFrameSamplingPolicy`` is the whole knob set of that conversion and belongs
+in the request log: it decides how many vision tokens the request costs.
 """
 
 import base64
