@@ -953,6 +953,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 # rewind; the edge cannot see that here and those R rows go
                 # unconsumed.)
                 request.lwd_speculative_hit = hit
+                # The request runs before READY, so the probe hit is the only
+                # figure available for its first output; READY overwrites it
+                # when it lands first.
+                self.scheduler.lwd_edge_record_prefix_hit(request, hit)
                 hit -= min(hit, control.replay_tokens)
                 request.lwd_speculative_prefix = True
                 request.lwd_speculative_start = hit

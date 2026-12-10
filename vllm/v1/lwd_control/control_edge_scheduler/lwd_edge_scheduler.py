@@ -73,6 +73,7 @@ from vllm.v1.lwd_control.lwd_model.lwd_model_family import (
     LwdModelFamily,
     lwd_select_model_family,
 )
+from vllm.v1.metrics.stats import PrefillStats
 from vllm.v1.request import RequestStatus
 
 if TYPE_CHECKING:
@@ -132,6 +133,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             kwargs["vllm_config"] = lwd_edge_scheduler_config(kwargs["vllm_config"])
         super().__init__(*args, **kwargs)
         self._lwd_prefix_hash_block_size = 0
+        self._lwd_prefix_hits: dict[str, int] = {}
         self._lwd_pending_refills: deque[SchedulerOutput] = deque()
         self._lwd_announced_refills: set[tuple[LwdConnectionId, int]] = set()
         # Injected by the engine once every cloud accepted the handshake.
@@ -722,6 +724,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     self.lwd_on_tokens(request)
             if finished_now and self.lwd_on_finish is not None:
                 self.lwd_on_finish(request)
+            # Settling drops the recorded prefix hit, so take the one-shot
+            # stats before a request whose first output also finishes is
+            # settled below.
+            prefill_stats = self._lwd_take_prefill_stats(request)
             if finished_now:
                 # The ground truth of the cloud's stop decision lands here:
                 # native finish settles the account (KV/cache release and
@@ -744,6 +750,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     request_id,
                     sampled_token_ids,
                     finish_reason=finish_reason,
+                    prefill_stats=prefill_stats,
                 )
             )
             if finished_now:
@@ -944,6 +951,44 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         request.num_computed_tokens = start
         if 0 <= replay_start < hit_tokens:
             request.replay_start = replay_start
+        self.lwd_edge_record_prefix_hit(request, hit_tokens)
+        return True
+
+    def lwd_edge_record_prefix_hit(self, request: Request, hit_tokens: int) -> None:
+        """Record a cloud-reserved prefix hit for the usage counters.
+
+        The edge owns no KV cache, so the API server reports cached_tokens=0
+        unless the reservation is surfaced here. The record is consumed by
+        the request's first delivered output (see _lwd_take_prefill_stats).
+        """
+        if hit_tokens > 0:
+            self._lwd_prefix_hits[request.request_id] = hit_tokens
+
+    def lwd_edge_settle_prefix_hit(self, request: Request, hit_tokens: int) -> bool:
+        """Overwrite a recorded hit with the cloud's authoritative value.
+
+        A speculative request records its probe hit at admission and the
+        cloud confirms it with READY. The record is consumed by the first
+        delivered output, and the output processor reads prefill_stats on
+        that output only, so a READY that lands later cannot reach the
+        client: report it instead of recording it.
+
+        An out-of-range hit keeps the probe hit: PrefillStats asserts
+        cached <= prompt, so a bogus cloud value must not reach the first
+        output's stats.
+        """
+        if request.request_id not in self._lwd_prefix_hits:
+            return False
+        if not 0 <= hit_tokens < request.num_prompt_tokens:
+            lwd_logger.warning(
+                "[prefix] READY hit %d out of range for req=%s (prompt=%d); "
+                "keeping the probe hit",
+                hit_tokens,
+                request.request_id,
+                request.num_prompt_tokens,
+            )
+            return True
+        self._lwd_prefix_hits[request.request_id] = hit_tokens
         return True
 
     def lwd_edge_cancel_admission(self, request_id: str) -> None:
@@ -1244,9 +1289,28 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             return False
         return True
 
+    def _lwd_take_prefill_stats(self, request: Request) -> PrefillStats | None:
+        """Report the cloud's reserved prefix as cached prompt tokens.
+
+        The edge owns no KV cache, so the API server's usage counters stay
+        at zero unless the reservation is surfaced here. The hit is
+        reported once, on the request's first delivered output.
+        """
+        hit_tokens = self._lwd_prefix_hits.pop(request.request_id, 0)
+        if hit_tokens <= 0:
+            return None
+        stats = PrefillStats()
+        stats.set(
+            num_prompt_tokens=request.num_prompt_tokens,
+            num_local_cached_tokens=0,
+            num_external_cached_tokens=hit_tokens,
+        )
+        return stats
+
     def _lwd_settle_request(self, request_id: str) -> None:
         """Drop all request state on finish/abort. Send watermarks alone
         release pending batches after the first token."""
+        self._lwd_prefix_hits.pop(request_id, None)
         account = self._lwd_account_of(request_id)
         if account is None:
             return

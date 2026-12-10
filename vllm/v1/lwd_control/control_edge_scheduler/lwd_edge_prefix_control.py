@@ -193,6 +193,15 @@ class LwdEdgePrefixControl:
             )
             self._engine._lwd_abort_internally(request)
             return
+        if not self._engine.scheduler.lwd_edge_settle_prefix_hit(
+            request, reply.hit_tokens
+        ):
+            lwd_logger.warning(
+                "[prefix] late READY req=%s hit_tokens=%d: the first output "
+                "already consumed the hit, cached_tokens cannot be reported",
+                reply.request_id,
+                reply.hit_tokens,
+            )
         lwd_logger.info(
             "[prefix] READY req=%s hit_tokens=%d replay_start=%d probe_hit=%d "
             "speculative=1",

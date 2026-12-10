@@ -62,8 +62,11 @@ Qwen3.6/3.8 走 `Qwen3VLVideoBackend`，GLM-5.3-Flash 走 `Glm5NextVideoBackend`
   **prompt 短于一个块不可能命中**（例如 774 token 的请求恒为 0）。
 - 视频的媒体覆盖块可以命中并复用；命中后边侧只 embed 尾部窗口，continued prefill
   仍用权威 embedding。
-- 客户端 `prompt_tokens_details.cached_tokens` 由边侧在 prefix READY 时记录的
-  `hit_tokens` 上报（`prefill_stats`，只报一次）。
+- 客户端 `prompt_tokens_details.cached_tokens` 由边侧记录的云侧预留前缀上报
+  （`prefill_stats`，只报一次，且只在请求的**首个输出**上被消费）。
+- probe 命中的请求走 speculative 准入（不等 READY）：入队时先按 probe hit 记录，
+  READY 早于首个输出时用云侧权威 `hit_tokens` 覆盖；READY 晚到则只告警、报不上
+  （`output_processor` 只在首个输出读 `prefill_stats`）。
 
 ## 已知限制
 
