@@ -122,6 +122,10 @@ class LwdEdgeMmCache:
                 "check mm processor/receiver cache chain"
             )
         if not missing_features:
+            lwd_logger.debug(
+                "[Lwd][perf] mm-encoder reqs=%d items=0 (all cached)",
+                len(batch_meta.req_ids),
+            )
             return
         _t_enc = time.monotonic()
 
@@ -233,7 +237,20 @@ class LwdEdgeMmCache:
         total = sum(len(t) for t in batch_meta.token_ids)
         is_mm = torch.zeros(total, dtype=torch.bool)
         mm_embeds: list[torch.Tensor] = []
+        lwd_logger.debug(
+            "[Lwd][perf] mm-gather reqs=%d offsets=%d registered_reqs=%d",
+            len(batch_meta.req_ids),
+            len(batch_meta.prompt_offsets),
+            len(self._features),
+        )
         if len(batch_meta.prompt_offsets) != len(batch_meta.req_ids):
+            lwd_logger.error(
+                "[LWD] embed batch prompt_offsets=%d != req_ids=%d (reqs=%s); "
+                "multimodal placeholders would be embedded as text",
+                len(batch_meta.prompt_offsets),
+                len(batch_meta.req_ids),
+                batch_meta.req_ids,
+            )
             return mm_embeds, is_mm
         self.encode_missing(batch_meta, model, device, pin_memory)
         req_start = 0

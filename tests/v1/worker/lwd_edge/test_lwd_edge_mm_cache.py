@@ -118,3 +118,43 @@ def test_item_larger_than_the_budget_survives(
     cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
 
     assert sorted(cache._hash_embeds) == ["vid-0"]
+
+
+def test_second_encode_is_a_cache_hit() -> None:
+    """A repeated feature must not re-run the encoder."""
+    cache = LwdEdgeMmCache()
+    cache.register("r", [_feature("video", "vid-0", 0, 4)])
+    encoder = _RecordingEncoder(tokens_per_item=4)
+
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+    cache.encode_missing(_batch(), encoder, DEVICE, pin_memory=False)
+
+    assert encoder.calls == [1]
+
+
+def test_length_mismatch_guard_logs_and_returns_no_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard must stay loud: it silently embeds placeholders as text."""
+    errors: list[str] = []
+
+    class _RecordingLogger:
+        def debug(self, fmt: str, *args: object) -> None:
+            pass
+
+        def error(self, fmt: str, *args: object) -> None:
+            errors.append(fmt % args if args else fmt)
+
+    monkeypatch.setattr(lwd_edge_mm_cache, "lwd_logger", _RecordingLogger())
+    cache = LwdEdgeMmCache()
+    cache.register("r", [_feature("video", "vid-0", 0, 4)])
+    encoder = _RecordingEncoder(tokens_per_item=4)
+    batch = LwdEmbedBatch(req_ids=["r"], token_ids=[list(range(16))], prompt_offsets=[])
+
+    mm_embeds, is_mm = cache.gather_chunk(batch, encoder, DEVICE, pin_memory=False)
+
+    assert mm_embeds == []
+    assert not is_mm.any()
+    assert encoder.calls == []
+    assert len(errors) == 1
+    assert "embedded as text" in errors[0]
