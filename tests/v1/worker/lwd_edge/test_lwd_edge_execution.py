@@ -13,9 +13,10 @@ from vllm.config import ModelConfig
 from vllm.distributed.lwd.lwd_data_plane import LwdDataPlane
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
 from vllm.distributed.lwd.lwd_types import LwdTransferRequest
-from vllm.v1.core.sched.output import LwdUnembedBatch
+from vllm.v1.core.sched.output import LwdEmbedBatch, LwdUnembedBatch, NewRequestData
 from vllm.v1.worker.lwd_edge.lwd_edge_execution import (
     LwdEdgeExecutionMixin,
+    _LwdMropeState,
     select_token_batch,
 )
 
@@ -97,6 +98,96 @@ def _model_config(tmp_path: Path) -> ModelConfig:
     hf_config.model_type = "qwen3"
     hf_config.save_pretrained(tmp_path)
     return ModelConfig(model=str(tmp_path), max_model_len=16)
+
+
+class _PruningModel:
+    """Records native position recomputation and strips the five channels."""
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def recompute_mrope_positions(
+        self,
+        input_ids: list[int],
+        multimodal_embeddings: list[torch.Tensor],
+        mrope_positions: torch.Tensor,
+        num_computed_tokens: int,
+    ) -> tuple[list[torch.Tensor], torch.Tensor, int]:
+        self.calls.append(num_computed_tokens)
+        positions = mrope_positions.clone()
+        positions[:, num_computed_tokens : num_computed_tokens + 4] = 20
+        return [embeds[:, :-5] for embeds in multimodal_embeddings], positions, 0
+
+
+def _evs_runner() -> LwdEdgeExecutionMixin:
+    runner = object.__new__(LwdEdgeExecutionMixin)
+    runner.device = torch.device("cpu")
+    positions = torch.arange(24, dtype=torch.int64).view(3, 8)
+    runner._lwd_mrope_states = {
+        "r": _LwdMropeState(prompt_token_ids=list(range(8)), positions=positions)
+    }
+    return runner
+
+
+def _evs_batch(is_refill: bool = False) -> LwdEmbedBatch:
+    batch = LwdEmbedBatch(
+        req_ids=["r"], token_ids=[list(range(2, 6))], prompt_offsets=[2]
+    )
+    batch.is_refill = is_refill
+    return batch
+
+
+def test_evs_chunk_strips_channels_and_sends_authoritative_positions() -> None:
+    runner = _evs_runner()
+    model = _PruningModel()
+    mm_embeds = [[torch.arange(14, dtype=torch.float32).view(2, 7)]]
+
+    embeds, positions = runner._lwd_prepare_evs_chunk(_evs_batch(), mm_embeds, model)
+
+    assert model.calls == [2]
+    assert [tuple(item.shape) for item in embeds] == [(2, 2)]
+    assert positions.shape == (4, 3)
+    assert torch.equal(positions, torch.full((4, 3), 20, dtype=torch.int64))
+
+
+def test_evs_replayed_chunk_does_not_shift_positions_twice() -> None:
+    runner = _evs_runner()
+    model = _PruningModel()
+    mm_embeds = [[torch.arange(14, dtype=torch.float32).view(2, 7)]]
+
+    runner._lwd_prepare_evs_chunk(_evs_batch(), mm_embeds, model)
+    embeds, _ = runner._lwd_prepare_evs_chunk(_evs_batch(), mm_embeds, model)
+    refill_embeds, _ = runner._lwd_prepare_evs_chunk(
+        _evs_batch(is_refill=True), mm_embeds, model
+    )
+
+    assert model.calls == [2]
+    assert [tuple(item.shape) for item in embeds] == [(2, 2)]
+    assert [tuple(item.shape) for item in refill_embeds] == [(2, 2)]
+
+
+def test_evs_state_uses_full_prompt_positions_from_new_request() -> None:
+    runner = object.__new__(LwdEdgeExecutionMixin)
+    runner.device = torch.device("cpu")
+    runner._lwd_mrope_states = {}
+    expected = torch.arange(24, dtype=torch.int64).view(3, 8)
+    req_data = NewRequestData(
+        req_id="r",
+        prompt_token_ids=list(range(8)),
+        mm_features=[],
+        sampling_params=None,
+        pooling_params=None,
+        block_ids=(),
+        num_computed_tokens=0,
+        lora_request=None,
+        lwd_mrope_positions=expected.numpy().tobytes(),
+    )
+
+    runner._lwd_register_mrope_states([req_data])
+
+    state = runner._lwd_mrope_states["r"]
+    assert state.prompt_token_ids == list(range(8))
+    assert torch.equal(state.positions, expected)
 
 
 def test_unembed_waits_for_receive_completion_before_lm_head(

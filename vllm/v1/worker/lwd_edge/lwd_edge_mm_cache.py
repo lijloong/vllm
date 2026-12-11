@@ -40,8 +40,13 @@ _LWD_MM_HASH_CACHE_MAX_BYTES = 1 << 30
 class LwdEdgeMmCache:
     """Per-request MM feature bookkeeping + hash-shared encoder outputs."""
 
-    def __init__(self, encoder_token_budget: int) -> None:
+    def __init__(
+        self,
+        encoder_token_budget: int,
+        video_spatial_merge_size: int | None = None,
+    ) -> None:
         self._encoder_token_budget = encoder_token_budget
+        self._video_spatial_merge_size = video_spatial_merge_size
         self._features: dict[str, list[MultiModalFeatureSpec]] = {}
         self._hash_embeds: dict[str, object] = {}
         self._hash_embed_sizes: dict[str, int] = {}
@@ -133,7 +138,9 @@ class LwdEdgeMmCache:
         outputs: list[object] = []
         for modality, group in groupby(missing_features, key=lambda f: f.modality):
             for chunk in _split_by_token_budget(
-                list(group), self._encoder_token_budget
+                list(group),
+                self._encoder_token_budget,
+                self._video_spatial_merge_size,
             ):
                 items = [
                     (modality, feature.data)
@@ -223,28 +230,22 @@ class LwdEdgeMmCache:
         encoder_outputs)."""
         self._features.pop(req_id, None)
 
-    def gather_chunk(
+    def gather_chunk_by_request(
         self,
         batch_meta: LwdEmbedBatch,
         model: torch.nn.Module,
         device: torch.device,
         pin_memory: bool,
-    ) -> tuple[list[torch.Tensor], torch.Tensor]:
-        """Collect mm embeds rows for this chunk window + build the
-        is_multimodal mask.
+    ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
+        """Collect this chunk's mm rows grouped by request.
 
-        Encoding completes at the batch level before slicing (one grouped
-        batch, see encode_missing); afterwards each request only slices
-        the read-only cache. Window semantics match the native
-        _gather_mm_embeddings verbatim: intersect the feature's
-        placeholder span [offset, offset+length) with the chunk window
-        [p_offset, p_offset+n), slice embeds rows and set mask bits over
-        the intersection; images spanning chunks are collected segment by
-        segment. Requests whose window passed all mm segments have their
-        features removed along the way."""
+        Pruning models append position channels that must be stripped per
+        request before merging, so the caller needs the request boundary that
+        the flat ``gather_chunk`` contract deliberately hides.
+        """
         total = sum(len(t) for t in batch_meta.token_ids)
         is_mm = torch.zeros(total, dtype=torch.bool)
-        mm_embeds: list[torch.Tensor] = []
+        mm_embeds: list[list[torch.Tensor]] = []
         lwd_logger.debug(
             "[Lwd][perf] mm-gather reqs=%d offsets=%d registered_reqs=%d",
             len(batch_meta.req_ids),
@@ -271,6 +272,7 @@ class LwdEdgeMmCache:
                 (f.mm_position.offset + f.mm_position.length for f in features),
                 default=0,
             )
+            req_embeds: list[torch.Tensor] = []
             cached = self.encoder_outputs(req_id, p_offset, n)
             for pos_info, item_embeds in cached:
                 start_pos = pos_info.offset
@@ -291,26 +293,44 @@ class LwdEdgeMmCache:
                 else:
                     rows = item_embeds[start_idx:end_idx]
                     is_mm[req_start_pos + start_idx : req_start_pos + end_idx] = True
-                mm_embeds.append(rows)
+                req_embeds.append(rows)
+            mm_embeds.append(req_embeds)
             if features and p_offset + n >= max_end:
                 self.release_request(req_id)
             req_start += n
         return mm_embeds, is_mm
 
+    def gather_chunk(
+        self,
+        batch_meta: LwdEmbedBatch,
+        model: torch.nn.Module,
+        device: torch.device,
+        pin_memory: bool,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Collect mm embeds rows for this chunk window + build the mask."""
+        mm_embeds, is_mm = self.gather_chunk_by_request(
+            batch_meta, model, device, pin_memory
+        )
+        return [rows for req_rows in mm_embeds for rows in req_rows], is_mm
+
 
 def _split_by_token_budget(
-    features: list[MultiModalFeatureSpec], budget: int
+    features: list[MultiModalFeatureSpec],
+    budget: int,
+    video_spatial_merge_size: int | None = None,
 ) -> Iterator[list[MultiModalFeatureSpec]]:
     """Group features so one encoder forward stays within ``budget``.
 
     A single item larger than the budget still goes alone: the encoder
     cannot split one video, and native vLLM sizes its budget the same way
     (``max(max_num_encoder_input_tokens, max_tokens_per_mm_item)``).
+    Pruning changes the prompt rows but not the vision-tower input, so video
+    uses its original grid token count whenever the model exposes one.
     """
     batch: list[MultiModalFeatureSpec] = []
     tokens = 0
     for feature in features:
-        item_tokens = feature.mm_position.get_num_embeds()
+        item_tokens = _encoder_input_tokens(feature, video_spatial_merge_size)
         if item_tokens > budget:
             lwd_logger.warning(
                 "[LWD] mm item %s needs %d vision tokens, above the "
@@ -326,6 +346,20 @@ def _split_by_token_budget(
         tokens += item_tokens
     if batch:
         yield batch
+
+
+def _encoder_input_tokens(
+    feature: MultiModalFeatureSpec, video_spatial_merge_size: int | None
+) -> int:
+    """Vision-tower rows, independent of prompt-side video pruning."""
+    if feature.modality == "video" and video_spatial_merge_size is not None:
+        data = feature.data
+        if data is not None and "video_grid_thw" in data:
+            grid = data["video_grid_thw"].data
+            if isinstance(grid, torch.Tensor) and grid.numel() == 3:
+                t, h, w = (int(value) for value in grid.reshape(-1).tolist())
+                return t * h * w // video_spatial_merge_size**2
+    return feature.mm_position.get_num_embeds()
 
 
 def _iter_encode_batches(

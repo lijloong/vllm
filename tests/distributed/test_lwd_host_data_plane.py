@@ -15,7 +15,7 @@ from vllm.config.lwd.topology import (
     LwdDPConnection,
     LwdQosDataPlane,
 )
-from vllm.distributed.lwd.host import lwd_host_channels
+from vllm.distributed.lwd.host import lwd_host_channels, ucx_block_policy
 from vllm.distributed.lwd.host.ucx_io import (
     LwdBaseUcxChannelIo,
     LwdBaseUcxChannelIoConfig,
@@ -31,6 +31,21 @@ class _Transport:
 
 
 pytestmark = pytest.mark.skip_global_cleanup
+
+
+def test_up_block_budget_includes_position_aux_bytes() -> None:
+    without_aux = ucx_block_policy.resolve(
+        model_type="qwen3_5", hidden_size=4096, max_num_batched_tokens=8192
+    )
+    with_aux = ucx_block_policy.resolve(
+        model_type="qwen3_5",
+        hidden_size=4096,
+        aux_bytes_per_token=24,
+        max_num_batched_tokens=8192,
+    )
+
+    assert with_aux.aux_bytes_per_token == 24
+    assert with_aux.raw_mib > without_aux.raw_mib
 
 
 @pytest.mark.parametrize("device", ["cuda", "npu"])

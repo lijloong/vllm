@@ -646,6 +646,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 [request.request_id], request.client_index
             )
             return
+        # Capability and request policy must be settled before the prefix
+        # probe: EVS video requests bypass prefix reads, and unsupported
+        # modalities must never reach a cloud that would compute them wrongly.
+        self.scheduler.lwd_edge_prepare_request(request)
         if request.abort_immediately:
             self._lwd_add_request_after_probe(request)
             return

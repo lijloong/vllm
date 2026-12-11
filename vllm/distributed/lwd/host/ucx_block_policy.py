@@ -37,6 +37,7 @@ class LwdUcxBlockPlan:
     auto_up_block_mb: int
     raw_mib: float
     per_token_elements: int
+    aux_bytes_per_token: int
     model_type: str
     max_num_batched_tokens: int
     warnings: tuple[str, ...] = ()
@@ -88,6 +89,7 @@ def resolve(
     num_experts_per_tok: int = 0,
     num_engram_layers: int = 0,
     num_engram_cols: int = 0,
+    aux_bytes_per_token: int = 0,
     max_num_batched_tokens: int,
     explicit_up_block_mb: int | None = None,
     fallback_up_block_mb: int = FALLBACK_UP_BLOCK_MB,
@@ -115,6 +117,10 @@ def resolve(
         raise LwdUcxBlockPolicyError(
             f"fallback UP block must be positive, got {fallback_up_block_mb}"
         )
+    if aux_bytes_per_token < 0:
+        raise LwdUcxBlockPolicyError(
+            f"aux bytes per token must be non-negative, got {aux_bytes_per_token}"
+        )
 
     normalized_type = str(model_type or "").strip().lower()
     warnings: list[str] = []
@@ -131,6 +137,7 @@ def resolve(
                 auto_up_block_mb=0,
                 raw_mib=0.0,
                 per_token_elements=0,
+                aux_bytes_per_token=0,
                 model_type=normalized_type,
                 max_num_batched_tokens=max_num_batched_tokens,
                 warnings=tuple(warnings),
@@ -146,6 +153,7 @@ def resolve(
             auto_up_block_mb=0,
             raw_mib=0.0,
             per_token_elements=0,
+            aux_bytes_per_token=0,
             model_type=normalized_type,
             max_num_batched_tokens=max_num_batched_tokens,
             warnings=tuple(warnings),
@@ -165,7 +173,7 @@ def resolve(
         num_engram_layers=int(num_engram_layers),
         num_engram_cols=int(num_engram_cols),
     )
-    raw_bytes = max_num_batched_tokens * per_token * BF16_BYTES
+    raw_bytes = max_num_batched_tokens * (per_token * BF16_BYTES + aux_bytes_per_token)
     raw_mib = raw_bytes / float(1 << 20)
     auto_mb = _align_up_block_mb(raw_bytes)
 
@@ -182,6 +190,7 @@ def resolve(
             auto_up_block_mb=auto_mb,
             raw_mib=raw_mib,
             per_token_elements=per_token,
+            aux_bytes_per_token=aux_bytes_per_token,
             model_type=normalized_type,
             max_num_batched_tokens=max_num_batched_tokens,
             warnings=tuple(warnings),
@@ -193,6 +202,7 @@ def resolve(
         auto_up_block_mb=auto_mb,
         raw_mib=raw_mib,
         per_token_elements=per_token,
+        aux_bytes_per_token=aux_bytes_per_token,
         model_type=normalized_type,
         max_num_batched_tokens=max_num_batched_tokens,
         warnings=tuple(warnings),

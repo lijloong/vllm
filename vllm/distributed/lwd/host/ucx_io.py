@@ -582,8 +582,10 @@ class LwdBaseUcxChannelIo:
                     done_event = torch.Event()
                     done_event.record()
                 staged_event = None
-                if req.stage_segments is not None:
-                    staged_event = self._stage_to_buffers(buffer, req, done_event)
+                if req.stage_segments is not None or req.aux_stage_segments is not None:
+                    staged_event = self._stage_to_buffers(
+                        buffer, aux_buffer, req, done_event
+                    )
                 future._bind(
                     handles=[],
                     done_event=done_event,
@@ -604,9 +606,10 @@ class LwdBaseUcxChannelIo:
 
         return cb
 
-    def _stage_to_buffers(self, buffer: Any, req: Any, done_event: Any) -> Any:
-        """D2H-copy the main frame per stage_segment into each request's
-        pinned buffer.
+    def _stage_to_buffers(
+        self, buffer: Any, aux_buffer: Any, req: Any, done_event: Any
+    ) -> Any:
+        """D2H-copy the main and aux frames into their request buffers.
 
         Same semantics as the HCCL queue's staging path: the copy stream
         first waits done_event (descramble included), segments stay FIFO
@@ -615,8 +618,13 @@ class LwdBaseUcxChannelIo:
         copy_stream = self._copy_stream_or_create()
         copy_stream.wait_event(done_event)
         with copy_stream:
-            for dst, src_off, n in req.stage_segments:
+            for dst, src_off, n in req.stage_segments or ():
                 dst.copy_(buffer[src_off : src_off + n], non_blocking=True)
+            if req.aux_stage_segments:
+                if aux_buffer is None:
+                    raise RuntimeError("aux stage segments require an aux frame")
+                for dst, src_off, n in req.aux_stage_segments:
+                    dst.copy_(aux_buffer[src_off : src_off + n], non_blocking=True)
             staged_event = torch.Event()
             staged_event.record()
         return staged_event

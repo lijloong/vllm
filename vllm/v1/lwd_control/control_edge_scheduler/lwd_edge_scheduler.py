@@ -68,6 +68,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     LwdRefillNotify,
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
+from vllm.v1.lwd_control.lwd_model.lwd_evs import (
+    lwd_evs_positions_enabled,
+    lwd_evs_requested,
+)
 from vllm.v1.lwd_control.lwd_model.lwd_model_family import (
     LwdModelFamily,
     lwd_select_model_family,
@@ -1248,6 +1252,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             if request is None or prefill_finished:
                 self.lwd_model_family.release(request_id)
 
+    def lwd_edge_prepare_request(self, request: Request) -> None:
+        """Validate capabilities and apply request policy before probing."""
+        self._lwd_validate_request(request)
+
     def _lwd_validate_request(self, request: Request) -> None:
         """Mode boundary validation (edge capability surface): reject
         client-provided prompt_embeds/pooling/sampling params not carried
@@ -1286,8 +1294,16 @@ class LwdEdgeScheduler(LwdBaseScheduler):
     def _lwd_validate_mm_request(self, request: Request) -> None:
         """Multimodal allowlist: image and video (the merge/mrope chain and
         the media hash cover both; other modalities are unadapted, silently
-        letting them through would compute wrongly); reject EVS
-        (multimodal pruning)."""
+        letting them through would compute wrongly). EVS is limited to the
+        Qwen3.5 V1 path, whose pruned positions ride every UP chunk."""
+        if lwd_evs_requested(self.vllm_config) and not lwd_evs_positions_enabled(
+            self.vllm_config
+        ):
+            raise ValueError(
+                "[LWD] prefill-only mode supports EVS only for "
+                "Qwen3_5ForConditionalGeneration on the V1 runner "
+                f"(request {request.request_id})"
+            )
         if not request.mm_features:
             return
         unsupported_mm = sorted(
@@ -1304,12 +1320,12 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                 f"{', '.join(unsupported_mm)} "
                 f"(request {request.request_id})"
             )
-        mm_config = self.vllm_config.model_config.multimodal_config
-        if mm_config.is_multimodal_pruning_enabled():
-            raise ValueError(
-                "[LWD] prefill-only mode does not support multimodal "
-                f"pruning (EVS) (request {request.request_id})"
-            )
+        if lwd_evs_positions_enabled(self.vllm_config) and any(
+            feature.modality == "video" for feature in request.mm_features
+        ):
+            # A hit that covers video skips its encoder output, so the edge
+            # cannot reconstruct the pruned positions of the replayed rows.
+            request.skip_reading_prefix_cache = True
 
 
 def lwd_build_unembed_batch(

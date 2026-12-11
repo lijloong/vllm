@@ -261,6 +261,7 @@ class LwdTransferFuture:
             return
         with self._done_cond:
             self._tensor = None
+            self._aux_tensor = None
 
     # ------------------------------------------------------------------ #
     # Device-side ordering for consumers                                  #

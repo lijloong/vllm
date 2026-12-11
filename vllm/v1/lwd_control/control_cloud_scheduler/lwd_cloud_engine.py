@@ -84,6 +84,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_messages import (
     lwd_decode_structured_outputs,
 )
 from vllm.v1.lwd_control.lwd_control_diag import LwdControlDiag
+from vllm.v1.lwd_control.lwd_model.lwd_evs import lwd_evs_positions_enabled
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.request import Request
 
@@ -940,6 +941,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             make_recv_hint(
                 notify.seqno,
                 num_tokens,
+                num_tokens if lwd_evs_positions_enabled(self.vllm_config) else 0,
                 connection_id=connection_id,
                 **hint_fields,
             )

@@ -3,6 +3,8 @@
 
 from types import SimpleNamespace
 
+import torch
+
 from vllm.config.lwd import LwdConnectionId
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_cloud_dp_account import (
     LwdCloudDpAccount,
@@ -124,6 +126,25 @@ def test_abort_returns_original_routes_and_queues_worker_notice() -> None:
     assert notice.lwd_batch.seqno == -1
     assert notice.lwd_batch.batch_meta.aborted_req_ids == ["r2"]
     assert scheduler._lwd_aborted_req_ids == {DP0: [], DP1: ["r1"]}
+
+
+def test_admission_carries_full_prompt_positions_to_the_worker() -> None:
+    family = object.__new__(LwdMropeModelFamily)
+    family._positions = {}
+    expected = torch.arange(15, dtype=torch.int64).view(3, 5)
+    family._positions_fn = lambda **_kwargs: (expected, 0)
+    request = SimpleNamespace(
+        request_id="r1",
+        prompt_token_ids=[0, 1, 2, 3, 4],
+        num_prompt_tokens=5,
+        mm_features=[SimpleNamespace(modality="video")],
+        lwd_mrope_positions=b"",
+    )
+
+    family.admit(request)
+
+    assert request.lwd_mrope_positions == expected.numpy().tobytes()
+    assert family.prompt_mrope_positions("r1") == expected.numpy().tobytes()
 
 
 def test_range_leaves_mrope_bytes_empty_and_full_prompt_is_read_only() -> None:

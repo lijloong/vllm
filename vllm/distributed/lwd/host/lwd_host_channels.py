@@ -58,6 +58,10 @@ from vllm.v1.lwd_comm.lwd_up_payload import hash_layer_count
 from vllm.v1.lwd_control.lwd_comm.lwd_data_plane_hooks import (
     register_data_plane_add_hook,
 )
+from vllm.v1.lwd_control.lwd_model.lwd_evs import (
+    LWD_EVS_POSITION_BYTES_PER_TOKEN,
+    lwd_evs_positions_enabled,
+)
 
 from ..lwd_types import LwdChannelType
 from . import ucx_block_policy
@@ -271,6 +275,11 @@ def _resolve_up_block_mb() -> int:
             num_experts_per_tok=attr("num_experts_per_tok") or 0,
             num_engram_layers=num_engram_layers,
             num_engram_cols=num_engram_cols,
+            aux_bytes_per_token=(
+                LWD_EVS_POSITION_BYTES_PER_TOKEN
+                if lwd_evs_positions_enabled(vllm_config)
+                else 0
+            ),
             max_num_batched_tokens=max_num_batched_tokens,
             explicit_up_block_mb=_host_plane().up_buffer_size,
         )

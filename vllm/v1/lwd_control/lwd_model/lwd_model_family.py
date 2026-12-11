@@ -114,6 +114,9 @@ class LwdMropeModelFamily(LwdModelFamily):
             f"len {request.num_prompt_tokens} (request {request.request_id})"
         )
         self._positions[request.request_id] = positions
+        # The native scheduler copies this field into NewRequestData. LWD
+        # workers need the same whole-prompt rows the cloud announce carries.
+        request.lwd_mrope_positions = positions.contiguous().numpy().tobytes()
 
     def _resolve_positions_fn(self, request: Request) -> LwdMropePositionsFn:
         if self._positions_fn is None:

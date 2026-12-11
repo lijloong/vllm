@@ -28,7 +28,10 @@ from typing import Literal, TypeAlias
 
 import msgspec
 
-LWD_LINK_PROTOCOL_VERSION = 1
+# Version 2: EVS requires one int64 [rows, 3] M-RoPE aux frame with every
+# UP chunk. A peer that does not consume those rows would run the cloud with
+# the unpruned full-prompt positions, so mixed versions must fail the handshake.
+LWD_LINK_PROTOCOL_VERSION = 2
 LwdRunnerKind = Literal["v1", "v2"]
 
 

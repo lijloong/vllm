@@ -109,6 +109,9 @@ class LwdTransferRequest:
     # recv: optional segmented D2H destinations. Each tuple contains a pinned
     # host view, a flat source element offset, and the number of elements.
     stage_segments: list[tuple[Any, int, int]] | None = None
+    # recv: the same contract for an UP aux frame. A staged aux frame shares
+    # the main frame's completion event, so arrival means both are host-visible.
+    aux_stage_segments: list[tuple[Any, int, int]] | None = None
 
     @property
     def connection(self) -> ConnectionId:

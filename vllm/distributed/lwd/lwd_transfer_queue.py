@@ -267,15 +267,20 @@ class LwdBaseTransferQueue:
 
     @staticmethod
     def _validate_stage_segments(request: LwdTransferRequest) -> None:
-        if request.stage_segments is None:
-            return
-        for dst, src_offset, numel in request.stage_segments:
-            if src_offset < 0 or numel < 0 or src_offset + numel > request.num_elements:
-                raise ValueError(
-                    f"invalid stage segment offset={src_offset} numel={numel} "
-                    f"for recv num_elements={request.num_elements}"
-                )
-            if dst.numel() != numel:
-                raise ValueError(
-                    f"stage destination numel {dst.numel()} != segment numel {numel}"
-                )
+        for segments, num_elements in (
+            (request.stage_segments, request.num_elements),
+            (request.aux_stage_segments, request.aux_num_elements),
+        ):
+            if segments is None:
+                continue
+            for dst, src_offset, numel in segments:
+                if src_offset < 0 or numel < 0 or src_offset + numel > num_elements:
+                    raise ValueError(
+                        f"invalid stage segment offset={src_offset} numel={numel} "
+                        f"for recv num_elements={num_elements}"
+                    )
+                if dst.numel() != numel:
+                    raise ValueError(
+                        f"stage destination numel {dst.numel()} != "
+                        f"segment numel {numel}"
+                    )

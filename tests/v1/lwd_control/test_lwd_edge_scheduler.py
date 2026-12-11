@@ -79,12 +79,23 @@ def _mm_request_with(modality: str) -> Request:
     )
 
 
-def _mm_scheduler(pruning_rate: float = 0.0) -> LwdEdgeScheduler:
+def _mm_scheduler(
+    pruning_rate: float = 0.0,
+    *,
+    architecture: str = "Qwen3_5ForConditionalGeneration",
+    method: str = "evs",
+    use_v2_model_runner: bool = False,
+) -> LwdEdgeScheduler:
     scheduler = object.__new__(LwdEdgeScheduler)
     scheduler.vllm_config = SimpleNamespace(
+        use_v2_model_runner=use_v2_model_runner,
         model_config=SimpleNamespace(
-            multimodal_config=MultiModalConfig(video_pruning_rate=pruning_rate)
-        )
+            architecture=architecture,
+            multimodal_config=MultiModalConfig(
+                video_pruning_rate=pruning_rate,
+                video_pruning_method=method,
+            ),
+        ),
     )
     return scheduler
 
@@ -100,10 +111,31 @@ def test_mm_allowlist_accepts_video_and_rejects_audio() -> None:
         scheduler._lwd_validate_mm_request(_mm_request_with("audio"))
 
 
-def test_mm_pruning_is_still_rejected_for_video() -> None:
+def test_evs_video_bypasses_prefix_reads() -> None:
+    """Replayed video rows carry no encoder output to rebuild their positions."""
     scheduler = _mm_scheduler(pruning_rate=0.5)
+    video = _mm_request_with("video")
+    image = _mm_request_with("image")
 
-    with pytest.raises(ValueError, match="pruning"):
+    scheduler._lwd_validate_mm_request(video)
+    scheduler._lwd_validate_mm_request(image)
+
+    assert video.skip_reading_prefix_cache
+    assert not image.skip_reading_prefix_cache
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        _mm_scheduler(
+            pruning_rate=0.5, architecture="Glm5NextForConditionalGeneration"
+        ),
+        _mm_scheduler(pruning_rate=0.5, method="vidcom2"),
+        _mm_scheduler(pruning_rate=0.5, use_v2_model_runner=True),
+    ],
+)
+def test_evs_rejects_unsupported_runtime(scheduler: LwdEdgeScheduler) -> None:
+    with pytest.raises(ValueError, match="supports EVS only"):
         scheduler._lwd_validate_mm_request(_mm_request_with("video"))
 
 

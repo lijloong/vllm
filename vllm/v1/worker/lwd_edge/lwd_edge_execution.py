@@ -10,6 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NoReturn, Protocol
 
 import torch
@@ -24,6 +25,7 @@ from vllm.distributed.lwd.lwd_types import (
 )
 from vllm.lwd_logger import lwd_logger
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+from vllm.multimodal.utils import copy_mm_embedding_modality
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.core.sched.output import LwdEmbedBatch, LwdUnembedBatch
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -32,6 +34,11 @@ from vllm.v1.lwd_comm.lwd_up_payload import LwdUpPayloadLayout, hash_layer_count
 from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdRunnerKind
 from vllm.v1.lwd_control.lwd_exceptions import LwdTransferFailedError
 from vllm.v1.lwd_control.lwd_model.deepseek_v41.lwd_engram_hasher import LwdEngramHasher
+from vllm.v1.lwd_control.lwd_model.lwd_evs import (
+    LWD_EVS_POSITION_CHANNELS,
+    LWD_EVS_POSITION_DIMS,
+    lwd_evs_positions_enabled,
+)
 from vllm.v1.outputs import ModelRunnerOutput
 
 from .lwd_edge_mm_cache import LwdEdgeMmCache
@@ -39,7 +46,7 @@ from .lwd_hash_tables import load_tid2eid_tables
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 
 
 class LwdEdgeWorkerProtocol(Protocol):
@@ -56,6 +63,15 @@ def select_token_batch(logits: torch.Tensor, ranks: list[int]) -> list[int]:
     _, sorted_idx = torch.sort(logits, dim=-1, descending=True, stable=True)
     row = torch.arange(len(ranks), device=logits.device)
     return sorted_idx[row, torch.tensor(ranks, device=logits.device)].tolist()
+
+
+@dataclass
+class _LwdMropeState:
+    """Authoritative edge-side prompt positions for one LWD request."""
+
+    prompt_token_ids: list[int]
+    positions: torch.Tensor
+    recomputed_offsets: set[int] = field(default_factory=set)
 
 
 class LwdEdgeExecutionMixin:
@@ -81,11 +97,16 @@ class LwdEdgeExecutionMixin:
             and lwd_config.topology.deployment.data_plane_comm == "host"
         )
         self._lwd_staging_rings: dict[str, LwdPinnedStaging] = {}
+        vision_config = getattr(self.model_config.hf_config, "vision_config", None)
+        video_spatial_merge_size = getattr(vision_config, "spatial_merge_size", None)
         self.mm_cache = LwdEdgeMmCache(
             encoder_token_budget=(
                 self.vllm_config.scheduler_config.max_num_encoder_input_tokens
-            )
+            ),
+            video_spatial_merge_size=video_spatial_merge_size,
         )
+        self._lwd_evs_positions_enabled = lwd_evs_positions_enabled(self.vllm_config)
+        self._lwd_mrope_states: dict[str, _LwdMropeState] = {}
         self.tid2eid_tables: list[torch.Tensor] = []
         self._lwd_up_send_inflight: dict[
             ConnectionId, deque[tuple[int, LwdTransferFuture]]
@@ -259,7 +280,7 @@ class LwdEdgeExecutionMixin:
         batch_meta: LwdEmbedBatch,
         scheduler_output: SchedulerOutput,
         model: torch.nn.Module,
-    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+    ) -> tuple[list[list[torch.Tensor]], torch.Tensor]:
         is_refill = getattr(batch_meta, "is_refill", False)
         new_reqs = scheduler_output.scheduled_new_reqs
         snapshot = (
@@ -276,13 +297,15 @@ class LwdEdgeExecutionMixin:
                 if feats:
                     self.mm_cache.register(req_data.req_id, feats)
                     registered_feats += len(feats)
+            if self._lwd_evs_positions_enabled:
+                self._lwd_register_mrope_states(new_reqs)
             lwd_logger.debug(
                 "[Lwd][perf] mm-gather-enter reqs=%d new_reqs=%d registered_feats=%d",
                 len(batch_meta.req_ids),
                 len(new_reqs),
                 registered_feats,
             )
-            return self.mm_cache.gather_chunk(
+            return self.mm_cache.gather_chunk_by_request(
                 batch_meta,
                 model,
                 self.device,
@@ -291,6 +314,100 @@ class LwdEdgeExecutionMixin:
         finally:
             if is_refill:
                 self.mm_cache.restore_features(snapshot)
+
+    def _lwd_register_mrope_states(self, new_reqs: list[NewRequestData]) -> None:
+        """Seed per-request prompt ids and the unpruned position tensor."""
+        for req_data in new_reqs:
+            req_id = req_data.req_id
+            if req_id in self._lwd_mrope_states:
+                continue
+            prompt_token_ids = req_data.prompt_token_ids
+            if prompt_token_ids is None:
+                raise RuntimeError(
+                    f"[LWD] EVS position state for {req_id} is missing before "
+                    "its refill chunk"
+                )
+            prompt_len = len(prompt_token_ids)
+            payload = req_data.lwd_mrope_positions
+            if payload:
+                expected = LWD_EVS_POSITION_DIMS * prompt_len * 8
+                if len(payload) != expected:
+                    raise RuntimeError(
+                        f"[LWD] EVS position payload for {req_id} has "
+                        f"{len(payload)} bytes, expected {expected}"
+                    )
+                positions = (
+                    torch.frombuffer(bytearray(payload), dtype=torch.int64)
+                    .view(LWD_EVS_POSITION_DIMS, prompt_len)
+                    .to(self.device)
+                )
+            else:
+                positions = (
+                    torch.arange(prompt_len, device=self.device)
+                    .unsqueeze(0)
+                    .expand(LWD_EVS_POSITION_DIMS, prompt_len)
+                    .clone()
+                )
+            self._lwd_mrope_states[req_id] = _LwdMropeState(
+                prompt_token_ids=list(prompt_token_ids), positions=positions
+            )
+
+    def _lwd_prepare_evs_chunk(
+        self,
+        batch_meta: LwdEmbedBatch,
+        mm_embeds: list[list[torch.Tensor]],
+        model: torch.nn.Module,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Strip pruning channels and build this chunk's position aux frame."""
+        recompute = getattr(model, "recompute_mrope_positions", None)
+        if recompute is None:
+            raise RuntimeError(
+                "[LWD] EVS requires the edge model to implement "
+                "recompute_mrope_positions"
+            )
+        is_refill = getattr(batch_meta, "is_refill", False)
+        flattened: list[torch.Tensor] = []
+        positions: list[torch.Tensor] = []
+        for req_id, token_ids, p_offset, req_embeds in zip(
+            batch_meta.req_ids,
+            batch_meta.token_ids,
+            batch_meta.prompt_offsets,
+            mm_embeds,
+            strict=True,
+        ):
+            state = self._lwd_mrope_states.get(req_id)
+            if state is None:
+                raise RuntimeError(f"[LWD] EVS position state missing for {req_id}")
+            n = len(token_ids)
+            if (
+                req_embeds
+                and not is_refill
+                and p_offset not in state.recomputed_offsets
+            ):
+                old_embeds = req_embeds
+                req_embeds, new_positions, _delta = recompute(
+                    input_ids=state.prompt_token_ids,
+                    multimodal_embeddings=old_embeds,
+                    mrope_positions=state.positions,
+                    num_computed_tokens=p_offset,
+                )
+                req_embeds = [
+                    copy_mm_embedding_modality(src, dst)
+                    for src, dst in zip(old_embeds, req_embeds, strict=True)
+                ]
+                state.positions = new_positions
+                state.recomputed_offsets.add(p_offset)
+            elif req_embeds:
+                # A refill replays rows whose positions are already
+                # authoritative. Strip the trailing channels without applying
+                # the non-idempotent position shift a second time.
+                req_embeds = [
+                    copy_mm_embedding_modality(src, src[:, :-LWD_EVS_POSITION_CHANNELS])
+                    for src in req_embeds
+                ]
+            flattened.extend(req_embeds)
+            positions.append(state.positions[:, p_offset : p_offset + n].T.contiguous())
+        return flattened, torch.cat(positions, dim=0)
 
     @torch.inference_mode()
     def execute_lwd_embed(
@@ -316,7 +433,16 @@ class LwdEdgeExecutionMixin:
         # collect vision-tower embeds for this chunk window + build the
         # is_multimodal mask and take the model's native embed_input_ids
         # merge branch; text-only batches take the original direct path.
-        mm_embeds, is_mm = self._lwd_gather_mm(batch_meta, scheduler_output, model)
+        mm_embeds_by_req, is_mm = self._lwd_gather_mm(
+            batch_meta, scheduler_output, model
+        )
+        aux_positions = None
+        if self._lwd_evs_positions_enabled:
+            mm_embeds, aux_positions = self._lwd_prepare_evs_chunk(
+                batch_meta, mm_embeds_by_req, model
+            )
+        else:
+            mm_embeds = [rows for req_rows in mm_embeds_by_req for rows in req_rows]
         lwd_logger.debug(
             "[Lwd][perf] mm-merge items=%d is_mm_rows=%d",
             len(mm_embeds),
@@ -333,10 +459,9 @@ class LwdEdgeExecutionMixin:
         _t_fwd = time.monotonic()
         payload = self._lwd_build_up_payload(seqno, embeds, flat_token_ids, batch_meta)
 
-        # mrope positions ride the control plane with the RangeNotify
-        # (wire_version>=2); the data plane sends only the main embeds
-        # frame. The aux frame mechanism stays in the channel layer for
-        # deepstack and other future payloads; mrope no longer uses it.
+        # Static M-RoPE still rides the RequestNotify. With EVS the pruned
+        # positions are only known here, so this chunk's authoritative rows
+        # accompany the main embedding frame in the existing aux slot.
         request = LwdTransferRequest(
             channel=LwdChannelType.UP,
             op="send",
@@ -345,6 +470,9 @@ class LwdEdgeExecutionMixin:
             edge_id=connection.edge_id,
             cloud_id=connection.cloud_id,
             tensor=payload,
+            aux_tensor=aux_positions,
+            aux_num_elements=0 if aux_positions is None else aux_positions.numel(),
+            aux_dtype=None if aux_positions is None else torch.int64,
             seqno=seqno,
         )
         self._lwd_submit_up_send(request)
@@ -439,6 +567,7 @@ class LwdEdgeExecutionMixin:
         """Drop per-request MM and Engram state, including aborted prefills."""
         self.mm_cache.release_finished(list(finished_req_ids))
         for req_id in finished_req_ids:
+            self._lwd_mrope_states.pop(req_id, None)
             self._lwd_engram_prompts.pop(req_id, None)
 
     @torch.inference_mode()

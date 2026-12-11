@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from vllm.config.lwd import LwdConnectionId
+from vllm.config.multimodal import MultiModalConfig
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import LwdBatch, LwdBatchType, SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
@@ -227,6 +228,13 @@ def _prefix_scheduler(
 def _engine(prompt_lens: dict[str, int] | None = None) -> LwdCloudEngineCoreMixin:
     engine = LwdCloudEngineCoreMixin.__new__(LwdCloudEngineCoreMixin)
     engine.lwd_config = SimpleNamespace(instance_id=0)
+    engine.vllm_config = SimpleNamespace(
+        use_v2_model_runner=False,
+        model_config=SimpleNamespace(
+            architecture="Qwen3_5ForConditionalGeneration",
+            multimodal_config=MultiModalConfig(),
+        ),
+    )
     engine.scheduler = SimpleNamespace(
         lwd_recv_rows={},
         pending_c2e=[],
@@ -547,7 +555,7 @@ def test_range_notify_posts_only_extended_hint(monkeypatch: pytest.MonkeyPatch) 
 
     engine._lwd_handle_range_notify(_CONNECTION, notify)
     args, kwargs = posted[0]
-    assert args == (7, 5)
+    assert args == (7, 5, 0)
     assert kwargs == {
         "connection_id": _CONNECTION,
         "req_ids": ["a", "b"],
@@ -556,6 +564,30 @@ def test_range_notify_posts_only_extended_hint(monkeypatch: pytest.MonkeyPatch) 
         "prompt_lens": [8, 6],
         "prefix_nonces": [3, 5],
     }
+
+
+def test_range_notify_declares_one_position_row_per_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_ascend.worker.lwd_cloud_model import lwd_pre_recv
+
+    engine = _engine({"a": 8})
+    engine.vllm_config.model_config.multimodal_config = MultiModalConfig(
+        video_pruning_rate=0.5
+    )
+    posted: list[Any] = []
+    monkeypatch.setattr(
+        lwd_pre_recv,
+        "make_recv_hint",
+        lambda *args, **kwargs: (args, kwargs),
+    )
+    monkeypatch.setattr(lwd_pre_recv, "post_irecv_hint", posted.append)
+
+    engine._lwd_handle_range_notify(
+        _CONNECTION, LwdRangeNotify(7, [LwdRangeItem("a", 2, 3)])
+    )
+
+    assert posted[0][0] == (7, 3, 3)
 
 
 def test_range_notify_without_prompt_length_fails_fast() -> None:
@@ -596,7 +628,7 @@ def test_range_notify_dispatch_queues_and_the_engine_drain_posts_the_hint(
 
     engine._lwd_handle_range_notify(_CONNECTION, notify)
     args, kwargs = posted[0]
-    assert args == (7, 5)
+    assert args == (7, 5, 0)
     assert kwargs == {
         "connection_id": _CONNECTION,
         "req_ids": ["a", "b"],
@@ -732,7 +764,7 @@ def test_abort_before_mixed_range_still_posts_complete_hint(
 
     engine._lwd_handle_range_notify(_CONNECTION, notify)
     args, kwargs = posted[0]
-    assert args == (7, 5)
+    assert args == (7, 5, 0)
     assert kwargs["connection_id"] == _CONNECTION
     assert kwargs["req_ids"] == ["a", "b"]
     assert kwargs["prompt_lens"] == [8, 6]

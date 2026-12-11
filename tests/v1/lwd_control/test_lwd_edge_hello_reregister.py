@@ -30,7 +30,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_control_plane import (
     LwdHandshakeError,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_handshake import LwdEdgeHandshake
-from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import LwdLinkHello
+from vllm.v1.lwd_control.lwd_comm.lwd_link_protocol import (
+    LWD_LINK_PROTOCOL_VERSION,
+    LwdLinkHello,
+)
 
 CONNECTION = LwdConnectionId(0, 0, 0)
 CONNECTION_C1 = LwdConnectionId(0, 1, 0)
@@ -38,7 +41,7 @@ CONNECTION_C1 = LwdConnectionId(0, 1, 0)
 
 def _hello() -> LwdLinkHello:
     return LwdLinkHello(
-        link_version=1,
+        link_version=LWD_LINK_PROTOCOL_VERSION,
         instance_id=0,
         dp_rank=0,
         dp_size=1,
