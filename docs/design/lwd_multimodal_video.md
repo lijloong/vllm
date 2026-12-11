@@ -10,9 +10,10 @@
 | --- | --- |
 | `lwd_comm/lwd_prefix.py` | 媒体哈希链 `_MODALITY_IDS` 增加 `video: 2`（`image: 1` 不变，wire 向后兼容） |
 | `control_edge_scheduler/lwd_edge_probe.py` | probe 的媒体项收录 image + video（排除 `prompt_embeds`） |
-| `control_edge_scheduler/lwd_edge_scheduler.py` | 白名单放行 `video`；EVS 剪枝仍拒绝 |
+| `control_edge_scheduler/lwd_edge_scheduler.py` | 白名单放行 `video`；EVS 仅对 Qwen3.5 V1 放行，含视频请求绕开前缀读缓存 |
 | `lwd_comm/lwd_mm_identity.py` | 指纹覆盖视频处理器类/配置与解码库；`MM_ABI_VERSION` 升为 `mm2` |
 | `worker/lwd_edge/lwd_edge_mm_cache.py` | 视频逐条编码；图片按 vision token 预算分批（预算 = `scheduler_config.max_num_encoder_input_tokens`）；编码缓存按字节预算（1 GiB） |
+| `worker/lwd_edge/lwd_edge_execution.py` | EVS 逐请求调用原生位置重算，剥离 5 列并随 UP aux 帧发送位置 |
 | `control_edge_scheduler/lwd_edge_scheduler.py` | 云侧预留前缀上报为 `prefill_stats`，客户端 `cached_tokens` 反映真实命中 |
 
 ## 部署须知
@@ -25,7 +26,9 @@
   容易撞解码预算。
 - `--trust-request-mm-kwargs`：请求级 `media_io_kwargs` / `mm_processor_kwargs`
   默认被拒，要用请求级覆盖必须开。
-- `--video-pruning-rate`：LWD 下仍被拒绝（见"已知限制"）。
+- `--video-pruning-rate`：仅 Qwen3.6/3.8 的 V1 LWD runner 支持 EVS，位置随每个
+  UP chunk 的 aux 帧发送；GLM-5.3-Flash、VidCom2 和 MRV2 会被拒绝。设计与限制见
+  `docs/design/lwd_evs_positions.md`。
 
 ### loader 语义（最容易踩）
 
@@ -49,6 +52,8 @@ Qwen3.6/3.8 走 `Qwen3VLVideoBackend`，GLM-5.3-Flash 走 `Glm5NextVideoBackend`
 ### ABI 一致性（破坏性）
 
 - `MM_ABI_VERSION = mm2`：**边云必须同版本**，混版本会在握手被拒。
+- `LWD_LINK_PROTOCOL_VERSION = 2`：EVS 的每个 UP chunk 携带位置 aux 帧，边云必须
+  同版本；旧云侧不会消费 aux 行，不能降级运行。
 - `limit_per_prompt` / `media_io_kwargs` / `mm_processor_kwargs` /
   `video_pruning_rate` 都在指纹里，**两边必须完全一致**，否则所有多模态请求被拒。
 
@@ -57,15 +62,15 @@ Qwen3.6/3.8 走 `Qwen3VLVideoBackend`，GLM-5.3-Flash 走 `Glm5NextVideoBackend`
 - 命中数是 LWD 哈希块大小的整数倍（本部署 `hash_block_size=896`）；
   **prompt 短于一个块不可能命中**（例如 774 token 的请求恒为 0）。
 - 视频的媒体覆盖块可以命中并复用；命中后边侧只 embed 尾部窗口，continued prefill
-  仍用权威 embedding。
+  仍用权威 embedding。**EVS 开启时含视频请求绕开前缀读缓存**，因此其
+  `cached_tokens` 预期为 0；图片和纯文本不受影响。
 - 客户端 `prompt_tokens_details.cached_tokens` 由边侧在 prefix READY 时记录的
   `hit_tokens` 上报（`prefill_stats`，只报一次）。
 
 ## 已知限制
 
-- **EVS（`--video-pruning-rate`）不支持**：边侧缺剪枝后的 M-RoPE 重算；GLM 本身也没有
-  剪枝实现（只有 `is_multimodal_pruning_enabled` 标志），打开只会关掉 encoder CUDA
-  graph 而不省 token。LWD 侧显式拒绝。
+- **EVS 范围有限**：仅 Qwen3.6/3.8 的 V1 runner + `evs` 方法支持；GLM-5.3-Flash
+  没有剪枝实现，VidCom2 与 MRV2 也未适配。含视频请求不使用前缀读缓存。
 - **边侧 encoder budget 只有算力侧**：每次 forward 的 vision token 有上限（`max_num_encoder_input_tokens`），超预算的单条目单独编码并告警；**跨 chunk 窗口的准入/背压仍然没有**——预算超了不会推迟，直接编，多视频并发时峰值仍靠逐条编码兜底。
 - **audio / audio-in-video 不支持**：三个模型都没有 audio 分支。
 - **`gather_chunk` 长度守卫是存量静默返回**：`prompt_offsets` 与 `req_ids` 不齐时会返回

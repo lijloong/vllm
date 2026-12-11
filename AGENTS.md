@@ -53,7 +53,8 @@ LWD (Layerwise Disaggregated) 是基于 vLLM v1 引擎的边云分布式推理�
 - 帧数由模型专属 loader 的 `fps` + `max_frames` 决定 (`num_frames` 对 Qwen3-VL/GLM 无效); `max_pixels` 对视频是**整段预算**, 每帧像素约等于 `max_pixels / 帧数`.
 - `limit_per_prompt` / `media_io_kwargs` / `mm_processor_kwargs` / `video_pruning_rate` 都在 MM-ABI 指纹里 (`lwd_comm/lwd_mm_identity.py`), 边云必须一致, 否则多模态请求被拒; ABI 版本为 `mm2`, 边云必须同版本.
 - 边侧没有 KV 缓存: 云侧前缀命中靠 prefix READY 记录的 `hit_tokens` 上报成 `prefill_stats`, 客户端 `cached_tokens` 才有值; 命中数是 LWD 哈希块大小的整数倍, prompt 短于一个块不可能命中.
-- 未支持: EVS (`--video-pruning-rate` 显式拒绝; GLM 无剪枝实现), 边侧 encoder 的准入/背压 (只有每次 forward 的 vision token 上限 + 视频逐条编码 + 1 GiB 字节缓存), audio.
+- 未支持: GLM-5.3-Flash / VidCom2 / MRV2 的 EVS, 边侧 encoder 的准入/背压 (只有每次 forward 的 vision token 上限 + 视频逐条编码 + 1 GiB 字节缓存), audio.
+- EVS 仅 Qwen3.6/3.8 V1 支持: 每个 UP chunk 带 `int64 [rows,3]` 位置 aux 帧, 主帧与 aux 共用 staging 完成事件; 含视频请求绕开前缀读缓存, 设计与限制见 `docs/design/lwd_evs_positions.md`; `LWD_LINK_PROTOCOL_VERSION = 2`.
 
 ## LWD 命名约定 (团队规范 7.5 的细化)
 

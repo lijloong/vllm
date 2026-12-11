@@ -135,7 +135,21 @@ The tombstone suppresses new D2H destinations and late arrival publication for t
 
 For multimodal requests, the edge computes the full-prompt `int64 [3, prompt_len]` M-RoPE positions once at admission and serializes them in `RequestNotify`. The cloud stores them on the request, attaches them to `scheduled_new_reqs`, and the runner validates `3 * prompt_len * 8` bytes before priming the full position tensor and its completion-position delta.
 
-Per-chunk `LwdRangeItem.mrope_positions` remains empty. M-RoPE does not use the UP auxiliary frame and does not participate in host staging.
+Per-chunk `LwdRangeItem.mrope_positions` remains empty. Static M-RoPE does not use the
+UP auxiliary frame and does not participate in host staging.
+
+## EVS position aux frame
+
+When LWD EVS is enabled, every UP chunk additionally carries one `int64 [rows, 3]`
+M-RoPE frame. `RangeNotify` declares `aux_rows = chunk_rows`, so the geometry is fixed
+before encoding. The host stager allocates one full-prompt pinned position buffer per
+request and plans aux D2H segments alongside the embedding segments. Main and aux
+segments share one staging completion event; W1 advances only after both are visible.
+
+The cloud runner copies and broadcasts the staged position window with the embedding
+window, then overlays it into the request's full position tensor before native input
+preparation. This is required because pruning positions are known only after the edge
+encoder runs. See `docs/design/lwd_evs_positions.md`.
 
 ## DeepSeek V4 tail
 
