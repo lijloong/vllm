@@ -6,7 +6,7 @@
 
 The fingerprint contributes HMAC material to media-covered blocks (hash domains
 0x04/0x05) and travels with v2 requests as
-``X-Edge-Cloud-MM-ABI: mm1:<base64url(fingerprint)>`` for cloud validation.
+``X-Edge-Cloud-MM-ABI: mm2:<base64url(fingerprint)>`` for cloud validation.
 Edge hashing and cloud validation must use identical inputs, so both share this
 module. Wire encoding remains centralized in ``lwd_prefix``.
 
@@ -35,7 +35,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     encode_digest,
 )
 
-MM_ABI_VERSION = "mm1"
+MM_ABI_VERSION = "mm2"
 
 _FILE_HASH_CHUNK_SIZE = 1024 * 1024
 # Versions of packages that determine media placeholders and content digests.
@@ -44,7 +44,18 @@ _PROCESSOR_SOFTWARE_PACKAGES = (
     "vllm-ascend",
     "transformers",
     "pillow",
+    # Video decoding backends decide which frames reach the processor, so a
+    # backend or version drift changes the placeholder count.
+    "torchcodec",
+    "av",
+    "opencv-python",
+    "opencv-python-headless",
 )
+_VIDEO_PROCESSOR_CONFIG_FILES = (
+    "video_preprocessor_config.json",
+    "preprocessor_config.json",
+)
+_CONFIG_UNAVAILABLE = "<unavailable>"
 # MultiModalConfig fields affecting preprocessing, placeholders, and digests.
 _MM_CONFIG_FIELDS = (
     "mm_processor_kwargs",
@@ -145,6 +156,8 @@ def compute_processor_fingerprint(model_config: Any) -> bytes:
         "hf_image_processor_config": getattr(
             model_config, "hf_image_processor_config", None
         ),
+        "video_processor_cls": _video_processor_cls_name(model_config),
+        "video_processor_config": _video_processor_config(model_config),
         "mm_hasher_algorithm": getattr(envs, "VLLM_MM_HASHER_ALGORITHM", None),
         "software_versions": {
             package: _package_version(package)
@@ -168,6 +181,52 @@ def _package_version(package: str) -> str | None:
         return version(package)
     except PackageNotFoundError:
         return None
+
+
+def _video_processor_cls_name(model_config: Any) -> str | None:
+    """Video processor class the checkpoint resolves to, or ``None``."""
+    from vllm.transformers_utils.processor import get_video_processor_cls_name
+
+    try:
+        return get_video_processor_cls_name(model_config)
+    except Exception:  # noqa: BLE001 - hub/IO failures degrade to None
+        return None
+
+
+def _video_processor_config(model_config: Any) -> Any:
+    """Raw video processor config; the sentinel when it cannot be read.
+
+    A read failure must not break image or text requests, and must not
+    silently match a peer that did read the file either: the sentinel keeps
+    the fingerprint computable while making the two sides differ. An
+    unreadable candidate does not hide the other one -- both are tried and
+    only an all-candidates failure yields the sentinel.
+
+    Only a file that exists but cannot be read (corrupt JSON, permissions)
+    counts as a read failure: a missing file, an offline hub or a hub error
+    make ``get_hf_file_to_dict`` return ``None``, which yields ``None`` here
+    so both sides agree on "no config".
+    """
+    from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+    model = getattr(model_config, "model", None)
+    if model is None:
+        return _CONFIG_UNAVAILABLE
+
+    revision = getattr(model_config, "revision", None)
+    kwargs = {} if revision is None else {"revision": revision}
+    read_error = False
+    for file_name in _VIDEO_PROCESSOR_CONFIG_FILES:
+        try:
+            config = get_hf_file_to_dict(file_name, model, **kwargs)
+        except Exception:  # noqa: BLE001
+            # One unreadable candidate must not hide the other one.
+            read_error = True
+            continue
+        if config:
+            _scrub_name_or_path(config, set())
+            return config
+    return _CONFIG_UNAVAILABLE if read_error else None
 
 
 def _config_hash(

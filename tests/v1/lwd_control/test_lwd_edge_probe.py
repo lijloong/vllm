@@ -10,6 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from vllm.config.lwd.topology import LwdConnectionId
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
     LwdEdgeEngineCore,
 )
@@ -620,3 +621,31 @@ def test_gateway_manager_threads_source_ip_into_probe_runtime() -> None:
         manager._runtime.cancel_task(drain_task)
     finally:
         manager.close()
+
+
+def _mm_feature(modality: str, offset: int) -> MultiModalFeatureSpec:
+    return MultiModalFeatureSpec(
+        data=None,
+        modality=modality,
+        identifier=f"{modality}-hash",
+        mm_position=PlaceholderRange(offset=offset, length=4),
+    )
+
+
+def test_media_items_cover_image_and_video() -> None:
+    """Video features must reach the probe manifest; passthrough must not.
+
+    A video left out of the manifest hashes its blocks as plain text, so a
+    different video with the same prompt would hit the cloud's prefix cache.
+    """
+    request = _request()
+    request.mm_features = [
+        _mm_feature("image", 0),
+        _mm_feature("video", 4),
+        _mm_feature("prompt_embeds", 8),
+    ]
+
+    items = LwdEdgeProbeManager._media_items(request)
+
+    assert [item.modality for item in items] == ["image", "video"]
+    assert [item.offset for item in items] == [0, 4]

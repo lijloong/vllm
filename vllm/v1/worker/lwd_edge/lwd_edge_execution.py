@@ -81,7 +81,11 @@ class LwdEdgeExecutionMixin:
             and lwd_config.topology.deployment.data_plane_comm == "host"
         )
         self._lwd_staging_rings: dict[str, LwdPinnedStaging] = {}
-        self.mm_cache = LwdEdgeMmCache()
+        self.mm_cache = LwdEdgeMmCache(
+            encoder_token_budget=(
+                self.vllm_config.scheduler_config.max_num_encoder_input_tokens
+            )
+        )
         self.tid2eid_tables: list[torch.Tensor] = []
         self._lwd_up_send_inflight: dict[
             ConnectionId, deque[tuple[int, LwdTransferFuture]]
@@ -266,12 +270,20 @@ class LwdEdgeExecutionMixin:
             else {}
         )
         try:
+            registered_feats = 0
             for req_data in new_reqs:
                 feats = [
                     f for f in req_data.mm_features if f.modality != "prompt_embeds"
                 ]
                 if feats:
                     self.mm_cache.register(req_data.req_id, feats)
+                    registered_feats += len(feats)
+            lwd_logger.debug(
+                "[Lwd][perf] mm-gather-enter reqs=%d new_reqs=%d registered_feats=%d",
+                len(batch_meta.req_ids),
+                len(new_reqs),
+                registered_feats,
+            )
             return self.mm_cache.gather_chunk(
                 batch_meta,
                 model,
@@ -307,6 +319,11 @@ class LwdEdgeExecutionMixin:
         # is_multimodal mask and take the model's native embed_input_ids
         # merge branch; text-only batches take the original direct path.
         mm_embeds, is_mm = self._lwd_gather_mm(batch_meta, scheduler_output, model)
+        lwd_logger.debug(
+            "[Lwd][perf] mm-merge items=%d is_mm_rows=%d",
+            len(mm_embeds),
+            int(is_mm.sum()),
+        )
         if mm_embeds:
             embeds = model.embed_input_ids(
                 token_ids_tensor,

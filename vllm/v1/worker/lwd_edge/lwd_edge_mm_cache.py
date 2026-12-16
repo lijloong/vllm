@@ -15,6 +15,8 @@ same image was re-encoded 30-way under concurrency).
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from itertools import groupby
 from typing import TYPE_CHECKING
 
 import torch
@@ -22,19 +24,28 @@ import torch
 from vllm.lwd_logger import lwd_logger
 
 if TYPE_CHECKING:
-    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.multimodal.inputs import (
+        BatchedTensorInputs,
+        MultiModalFeatureSpec,
+        MultiModalKwargsItem,
+        PlaceholderRange,
+    )
     from vllm.v1.core.sched.output import LwdEmbedBatch
 
-# mm_hash encode cache capacity (entries; one 1080p item is about 26MB HBM)
-_LWD_MM_HASH_CACHE_MAX_ITEMS = 32
+# mm_hash encode cache capacity (bytes of encoder output; one 1080p image is
+# about 26MB HBM, one video is an order of magnitude more).
+_LWD_MM_HASH_CACHE_MAX_BYTES = 1 << 30
 
 
 class LwdEdgeMmCache:
     """Per-request MM feature bookkeeping + hash-shared encoder outputs."""
 
-    def __init__(self) -> None:
+    def __init__(self, encoder_token_budget: int) -> None:
+        self._encoder_token_budget = encoder_token_budget
         self._features: dict[str, list[MultiModalFeatureSpec]] = {}
         self._hash_embeds: dict[str, object] = {}
+        self._hash_embed_sizes: dict[str, int] = {}
+        self._hash_embeds_nbytes = 0
 
     def register(self, req_id: str, feats: list[MultiModalFeatureSpec]) -> None:
         """Record a new request's MM features (first chunk carries data)."""
@@ -87,63 +98,75 @@ class LwdEdgeMmCache:
         syncs) dominates, and serializing per request would pay it N times
         — those serial calls also sit inside the worker's embed execution
         and block later unembed deliveries. Cache key (identifier) and
-        capacity-eviction semantics are unchanged; backfill order =
-        collection order (req_ids order × per-request feature order), and
-        the batched outputs are consumed in the same order — any
+        backfill order = collection order (req_ids order × per-request
+        feature order, one entry per identifier), and the outputs are consumed
+        in the same order — any
         misordering misattributes embeddings, with a total-count assert as
         the backstop."""
         missing_features = []
         missing_data = []
+        queued: set[str] = set()
         for req_id, token_ids, p_offset in zip(
             batch_meta.req_ids, batch_meta.token_ids, batch_meta.prompt_offsets
         ):
             for f in self._features_in_window(req_id, p_offset, len(token_ids)):
-                if f.identifier not in self._hash_embeds:
-                    if f.data is None:
-                        # Without data the image embeds cannot be computed —
-                        # silently skipping would embed image tokens as text;
-                        # fail fast.
-                        missing_data.append((req_id, f.identifier))
-                    else:
-                        missing_features.append(f)
+                if f.identifier in self._hash_embeds or f.identifier in queued:
+                    continue
+                if f.data is None:
+                    # Without data the embeddings cannot be computed —
+                    # silently skipping would embed placeholders as text;
+                    # fail fast.
+                    missing_data.append((req_id, f.identifier))
+                    continue
+                # One media item shared by several requests encodes once.
+                queued.add(f.identifier)
+                missing_features.append(f)
         if missing_data:
             raise RuntimeError(
                 f"[LWD] mm feature data missing: {missing_data}; "
-                "cannot compute image embeddings; "
+                "cannot compute multimodal embeddings; "
                 "check mm processor/receiver cache chain"
             )
         if not missing_features:
+            lwd_logger.debug(
+                "[Lwd][perf] mm-encoder reqs=%d items=0 (all cached)",
+                len(batch_meta.req_ids),
+            )
             return
         _t_enc = time.monotonic()
-        from vllm.multimodal.utils import group_and_batch_mm_kwargs
 
-        mm_kwargs = [
-            (f.modality, f.data) for f in missing_features if f.data is not None
-        ]
-        outputs_by_modality: dict[str, list[torch.Tensor]] = {}
-        num_outputs = 0
-        for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
-            mm_kwargs,
-            device=device,
-            pin_memory=pin_memory,
-        ):
-            batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
-            assert len(batch_outputs) == num_items, (
-                f"encoder outputs {len(batch_outputs)} != items {num_items} "
-                f"(modality={modality})"
-            )
-            outputs_by_modality.setdefault(modality, []).extend(batch_outputs)
-            num_outputs += len(batch_outputs)
-        assert num_outputs == len(missing_features), (
-            f"encoder outputs {num_outputs} != missing features {len(missing_features)}"
+        outputs: list[object] = []
+        for modality, group in groupby(missing_features, key=lambda f: f.modality):
+            for chunk in _split_by_token_budget(
+                list(group), self._encoder_token_budget
+            ):
+                items = [
+                    (modality, feature.data)
+                    for feature in chunk
+                    if feature.data is not None
+                ]
+                for (
+                    batch_modality,
+                    num_items,
+                    mm_kwargs_batch,
+                ) in _iter_encode_batches(
+                    modality,
+                    items,
+                    device=device,
+                    pin_memory=pin_memory,
+                ):
+                    batch_outputs = model.embed_multimodal(**mm_kwargs_batch)
+                    assert len(batch_outputs) == num_items, (
+                        f"encoder outputs {len(batch_outputs)} != items "
+                        f"{num_items} (modality={batch_modality})"
+                    )
+                    outputs.extend(batch_outputs)
+        assert len(outputs) == len(missing_features), (
+            f"encoder outputs {len(outputs)} != "
+            f"missing features {len(missing_features)}"
         )
-        for feature in missing_features:
-            self._hash_embeds[feature.identifier] = outputs_by_modality[
-                feature.modality
-            ].pop(0)
-        # Capacity eviction is FIFO; an evicted item is re-encoded on reuse.
-        while len(self._hash_embeds) > _LWD_MM_HASH_CACHE_MAX_ITEMS:
-            self._hash_embeds.pop(next(iter(self._hash_embeds)))
+        for feature, output in zip(missing_features, outputs, strict=True):
+            self._store_embed(feature.identifier, output)
         # Encoder runs only on cache misses; cache hits are not re-encoded.
         lwd_logger.debug(
             "[Lwd][perf] mm-encoder reqs=%d items=%d dur=%.2fms",
@@ -151,6 +174,46 @@ class LwdEdgeMmCache:
             len(missing_features),
             (time.monotonic() - _t_enc) * 1000,
         )
+
+    def _live_identifiers(self) -> set[str]:
+        """Identifiers a registered request still references."""
+        return {
+            feature.identifier
+            for features in self._features.values()
+            for feature in features
+        }
+
+    def _store_embed(self, identifier: str, embeds: object) -> None:
+        """Cache one encoder output and evict until the byte budget fits.
+
+        Entries a registered request still references are never evicted: the
+        batch that encoded them reads them back right after this call, and a
+        miss there fails the whole engine. With only live entries left the
+        cache stays over budget and warns -- admission control, which would
+        keep the live set inside the budget, is not implemented.
+        """
+        size = _embeds_nbytes(embeds)
+        old_size = self._hash_embed_sizes.get(identifier, 0)
+        self._hash_embeds[identifier] = embeds
+        self._hash_embed_sizes[identifier] = size
+        self._hash_embeds_nbytes += size - old_size
+        if self._hash_embeds_nbytes <= _LWD_MM_HASH_CACHE_MAX_BYTES:
+            return
+        live = self._live_identifiers()
+        for candidate in list(self._hash_embeds):
+            if self._hash_embeds_nbytes <= _LWD_MM_HASH_CACHE_MAX_BYTES:
+                break
+            if candidate in live:
+                continue
+            self._hash_embeds.pop(candidate)
+            self._hash_embeds_nbytes -= self._hash_embed_sizes.pop(candidate)
+        if self._hash_embeds_nbytes > _LWD_MM_HASH_CACHE_MAX_BYTES:
+            lwd_logger.warning(
+                "[LWD] mm encoder cache over budget with only live entries: "
+                "%d bytes in %d entries; eviction cannot free any of them",
+                self._hash_embeds_nbytes,
+                len(self._hash_embeds),
+            )
 
     def encoder_outputs(
         self, req_id: str, p_offset: int, n: int
@@ -163,8 +226,8 @@ class LwdEdgeMmCache:
         requests by content hash (mm_hash/identifier) — the same
         granularity as the centralized encoder cache, so same-image reuse
         never re-encodes; position info (mm_position) stays per-request,
-        only the encoded outputs are shared; capacity eviction is FIFO and
-        does not follow request lifetime. release_request drops the
+        only the encoded outputs are shared; capacity eviction is FIFO over
+        the entries no registered request references. release_request drops the
         request's positional features when the chunk window passes all mm
         segments or on the finished_req_ids backstop (the encode cache is
         untouched)."""
@@ -209,7 +272,20 @@ class LwdEdgeMmCache:
         total = sum(len(t) for t in batch_meta.token_ids)
         is_mm = torch.zeros(total, dtype=torch.bool)
         mm_embeds: list[torch.Tensor] = []
+        lwd_logger.debug(
+            "[Lwd][perf] mm-gather reqs=%d offsets=%d registered_reqs=%d",
+            len(batch_meta.req_ids),
+            len(batch_meta.prompt_offsets),
+            len(self._features),
+        )
         if len(batch_meta.prompt_offsets) != len(batch_meta.req_ids):
+            lwd_logger.error(
+                "[LWD] embed batch prompt_offsets=%d != req_ids=%d (reqs=%s); "
+                "multimodal placeholders would be embedded as text",
+                len(batch_meta.prompt_offsets),
+                len(batch_meta.req_ids),
+                batch_meta.req_ids,
+            )
             return mm_embeds, is_mm
         self.encode_missing(batch_meta, model, device, pin_memory)
         req_start = 0
@@ -247,3 +323,73 @@ class LwdEdgeMmCache:
                 self.release_request(req_id)
             req_start += n
         return mm_embeds, is_mm
+
+
+def _split_by_token_budget(
+    features: list[MultiModalFeatureSpec], budget: int
+) -> Iterator[list[MultiModalFeatureSpec]]:
+    """Group features so one encoder forward stays within ``budget``.
+
+    A single item larger than the budget still goes alone: the encoder
+    cannot split one video, and native vLLM sizes its budget the same way
+    (``max(max_num_encoder_input_tokens, max_tokens_per_mm_item)``).
+    """
+    batch: list[MultiModalFeatureSpec] = []
+    tokens = 0
+    for feature in features:
+        item_tokens = feature.mm_position.get_num_embeds()
+        if item_tokens > budget:
+            lwd_logger.warning(
+                "[LWD] mm item %s needs %d vision tokens, above the "
+                "per-forward budget %d; encoding it alone",
+                feature.identifier,
+                item_tokens,
+                budget,
+            )
+        if batch and tokens + item_tokens > budget:
+            yield batch
+            batch, tokens = [], 0
+        batch.append(feature)
+        tokens += item_tokens
+    if batch:
+        yield batch
+
+
+def _iter_encode_batches(
+    modality: str,
+    items: list[tuple[str, MultiModalKwargsItem]],
+    *,
+    device: torch.device,
+    pin_memory: bool,
+) -> Iterator[tuple[str, int, BatchedTensorInputs]]:
+    """Group items into encoder calls; video goes one item at a time.
+
+    One video already spans thousands of vision tokens and the edge has no
+    encoder budget, so a multi-video forward would size the peak by the whole
+    batch.
+    """
+    from vllm.multimodal.utils import group_and_batch_mm_kwargs
+
+    if modality != "video":
+        yield from group_and_batch_mm_kwargs(
+            items, device=device, pin_memory=pin_memory
+        )
+        return
+
+    for item in items:
+        batches = group_and_batch_mm_kwargs(
+            [item], device=device, pin_memory=pin_memory
+        )
+        batch = next(batches, None)
+        if batch is None:
+            raise RuntimeError(f"[LWD] no encoder batch for a single {modality} item")
+        yield batch
+
+
+def _embeds_nbytes(embeds: object) -> int:
+    """Bytes one cached encoder output holds; unknown shapes count as zero."""
+    if isinstance(embeds, torch.Tensor):
+        return embeds.numel() * embeds.element_size()
+    if isinstance(embeds, (list, tuple)):
+        return sum(_embeds_nbytes(item) for item in embeds)
+    return 0
