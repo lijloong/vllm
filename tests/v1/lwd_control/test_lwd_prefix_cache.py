@@ -26,8 +26,10 @@ from vllm.v1.lwd_control.control_scheduler.lwd_base_scheduler import (
     LwdBaseScheduler,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
+    MM_ABI_VERSION,
     mm_abi_header_value,
     negotiate_lwd_protocol,
+    validate_mm_abi_header,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     DIGEST_SIZE,
@@ -42,8 +44,10 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     HEADER_REQUEST_ID,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
+    LwdPrefixHasher,
     LwdPrefixManifest,
     LwdProbeResult,
+    encode_digest,
 )
 
 
@@ -532,3 +536,129 @@ def test_ready_replay_start_is_not_reduced_when_window_is_loaded() -> None:
     )
 
     assert lwd_prefix_replay_start(scheduler, SimpleNamespace(), 512) == 512
+
+
+class _MediaItem:
+    def __init__(self, modality: str, digest: bytes, offset: int, length: int) -> None:
+        self.modality = modality
+        self.digest = digest
+        self.offset = offset
+        self.length = length
+
+
+def test_media_manifest_hashes_video_items() -> None:
+    """Video media must reach the hash chain and stay distinct from image."""
+    hasher = LwdPrefixHasher(b"k" * 16, 4, processor_fingerprint=bytes(DIGEST_SIZE))
+    tokens = list(range(16))
+    digest = bytes(range(DIGEST_SIZE))
+
+    image = hasher.build_manifest("r", tokens, [_MediaItem("image", digest, 0, 8)])
+    video = hasher.build_manifest("r", tokens, [_MediaItem("video", digest, 0, 8)])
+
+    assert image.full_block_hashes != video.full_block_hashes
+
+    with pytest.raises(ValueError, match="unsupported media modality"):
+        hasher.build_manifest("r", tokens, [_MediaItem("audio", digest, 0, 8)])
+
+
+def test_mm_abi_version_is_video_capable() -> None:
+    """An mm1 peer must be rejected, not silently accepted as image-only."""
+    encoded = encode_digest(bytes(DIGEST_SIZE))
+
+    assert MM_ABI_VERSION == "mm2"
+    assert validate_mm_abi_header(f"{MM_ABI_VERSION}:{encoded}") == f"mm2:{encoded}"
+    with pytest.raises(ValueError, match="mm2"):
+        validate_mm_abi_header(f"mm1:{encoded}")
+
+
+def _model_config() -> SimpleNamespace:
+    return SimpleNamespace(model="model-under-test", revision=None)
+
+
+def test_video_processor_config_falls_back_past_an_unreadable_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One corrupt candidate must not hide the other one."""
+    from vllm.transformers_utils import repo_utils
+    from vllm.v1.lwd_control.lwd_comm import lwd_mm_identity
+
+    seen: list[str] = []
+
+    def _read(file_name: str, model: str, **kwargs: object) -> dict | None:
+        seen.append(file_name)
+        if file_name == "video_preprocessor_config.json":
+            raise ValueError("corrupt json")
+        return {"size": {"height": 224}}
+
+    monkeypatch.setattr(repo_utils, "get_hf_file_to_dict", _read)
+
+    config = lwd_mm_identity._video_processor_config(_model_config())
+
+    assert config == {"size": {"height": 224}}
+    assert seen == list(lwd_mm_identity._VIDEO_PROCESSOR_CONFIG_FILES)
+
+
+def test_video_processor_config_is_unavailable_when_every_file_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both candidates unreadable: the sentinel keeps the two sides apart."""
+    from vllm.transformers_utils import repo_utils
+    from vllm.v1.lwd_control.lwd_comm import lwd_mm_identity
+
+    def _read(file_name: str, model: str, **kwargs: object) -> dict | None:
+        raise ValueError("corrupt json")
+
+    monkeypatch.setattr(repo_utils, "get_hf_file_to_dict", _read)
+
+    assert (
+        lwd_mm_identity._video_processor_config(_model_config())
+        == lwd_mm_identity._CONFIG_UNAVAILABLE
+    )
+
+
+def test_video_processor_config_is_none_when_every_file_is_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing files are not a read failure: both sides agree on None."""
+    from vllm.transformers_utils import repo_utils
+    from vllm.v1.lwd_control.lwd_comm import lwd_mm_identity
+
+    monkeypatch.setattr(
+        repo_utils,
+        "get_hf_file_to_dict",
+        lambda file_name, model, **kwargs: None,
+    )
+
+    assert lwd_mm_identity._video_processor_config(_model_config()) is None
+
+
+def test_video_processor_config_is_unavailable_for_a_corrupt_local_file(
+    tmp_path,
+) -> None:
+    """A real unreadable file, not a mocked reader.
+
+    The mocked tests above pin the branch; this one pins the real trigger --
+    only a file that exists but cannot be read reaches the sentinel.
+    """
+    from vllm.v1.lwd_control.lwd_comm import lwd_mm_identity
+
+    (tmp_path / "video_preprocessor_config.json").write_text("{not json")
+
+    config = lwd_mm_identity._video_processor_config(
+        SimpleNamespace(model=str(tmp_path), revision=None)
+    )
+
+    assert config == lwd_mm_identity._CONFIG_UNAVAILABLE
+
+
+def test_video_processor_config_is_none_for_a_directory_without_configs(
+    tmp_path,
+) -> None:
+    """A model directory without either candidate yields None, not the sentinel."""
+    from vllm.v1.lwd_control.lwd_comm import lwd_mm_identity
+
+    config = lwd_mm_identity._video_processor_config(
+        SimpleNamespace(model=str(tmp_path), revision=None)
+    )
+
+    assert config is None
