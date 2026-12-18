@@ -26,6 +26,10 @@ from .lwd_edge_driver import (
 from .lwd_protocol import LwdConnectionKey
 from .lwd_sessions import LwdEdgeMembership
 
+# --- diagnostics (diag branch only) -------------------------------------- #
+def _lwd_diag(message: str, *args: Any) -> None:
+    logging.getLogger(__name__).warning("[LWD][diag] " + message, *args)
+
 if TYPE_CHECKING:
     from vllm.config.lwd import LwdConnectionId, LwdDPConnection
     from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
@@ -103,17 +107,30 @@ class LwdEdgeRuntimeAdapter:
         runtime_key = (key.cloud_name, key.dp_idx)
         existing = self._engine._lwd_runtime_connections.get(runtime_key)
         if existing is not None:
+            _lwd_diag("build_connection reuse key=%s", key)
             return existing
         command.edge = self._engine.lwd_config.instance.dp[0]
         connection = self._connection_factory(command)
         self._engine._lwd_runtime_connections[runtime_key] = connection
         self._engine.scheduler.lwd_add_runtime_connection(connection.connection_id)
         self._engine._lwd_register_probe_cloud(connection)
+        _lwd_diag(
+            "build_connection key=%s -> cloud=%s:%s ctrl=%s data=%s coord=%s",
+            key,
+            connection.cloud.addr,
+            connection.cloud.ctrl_port,
+            connection.cloud.ctrl_port,
+            connection.cloud.data_port,
+            connection.cloud.coord_port,
+        )
         return connection
 
     def open_host(self, connection: LwdDPConnection) -> None:
         results = self._engine.model_executor.collective_rpc(
             "lwd_build_runtime_connection", args=(connection,)
+        )
+        _lwd_diag(
+            "open_host %s rpc results=%r", connection.connection_id, results
         )
         self._require_one_worker("build", connection.connection_id, results)
 
@@ -126,6 +143,9 @@ class LwdEdgeRuntimeAdapter:
         ):
             return False
         self._require_one_worker("wait", connection.connection_id, results)
+        _lwd_diag(
+            "wait_host %s READY results=%r", connection.connection_id, results
+        )
         return True
 
     @staticmethod
@@ -153,6 +173,13 @@ class LwdEdgeRuntimeAdapter:
         assert isinstance(plane, LwdEdgeControlPlane)
         cloud = connection.cloud
         assert cloud.ctrl_port is not None
+        _lwd_diag(
+            "start_control %s -> %s session=%s dp_indices=%s",
+            connection.connection_id,
+            self._zmq_path(cloud.addr, cloud.ctrl_port),
+            request.session,
+            request.dp_indices,
+        )
         plane.add_link(
             self._zmq_path(cloud.addr, cloud.ctrl_port),
             connection.connection_id,
@@ -173,12 +200,14 @@ class LwdEdgeRuntimeAdapter:
         connection = self._engine._lwd_runtime_connections[runtime_key]
         real_id = connection.connection_id
         params = self._engine._lwd_cloud_params.get(real_id)
+        _lwd_diag("open_route %s params_present=%s", real_id, params is not None)
         if params is None:
             raise RuntimeError(f"[LWD] {real_id} has no scheduling limits")
         self._engine._lwd_check_cloud_params(real_id, params)
         self._check_prefix(real_id, params)
         self._engine._lwd_serviceable_connections.add(runtime_key)
         self._engine.scheduler.lwd_add_runtime_route(real_id)
+        _lwd_diag("open_route %s OPEN for service", real_id)
 
     def _check_prefix(self, connection_id: LwdConnectionId, params: Any) -> None:
         enabled = self._engine._lwd_prefix_enabled
@@ -304,6 +333,20 @@ def lwd_start_edge_discovery(
         ),
         scan_interval_s=discovery.scan_interval_s,
         missing_retry_max_seconds=discovery.missing_retry_max_seconds,
+    )
+    _lwd_diag(
+        "edge discovery config edge_name=%s cidrs=%s coord_ports=%s "
+        "max_addresses=%d concurrency=%d connect_timeout=%.1fs "
+        "scan_interval=%.1fs missing_retry_max=%.1fs remove_missing_after=%.1fs",
+        name,
+        discovery.cloud_cidrs,
+        discovery.coord_ports,
+        discovery.max_addresses,
+        discovery.connect_concurrency,
+        discovery.connect_timeout,
+        discovery.scan_interval_s,
+        discovery.missing_retry_max_seconds,
+        discovery.remove_missing_after_s,
     )
     logging.getLogger(__name__).info(
         "[LWD] dynamic edge timeouts discovery_http=%.1fs "

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Callable
@@ -24,6 +25,11 @@ from .lwd_sessions import LwdEdgeView, LwdSessionVerdict
 
 if TYPE_CHECKING:
     from vllm.config.lwd import LwdDPConnection
+
+
+# --- diagnostics (diag branch only) -------------------------------------- #
+def _lwd_diag(message: str, *args: object) -> None:
+    logging.getLogger(__name__).warning("[LWD][diag] " + message, *args)
 
 
 @dataclass
@@ -287,7 +293,20 @@ class LwdEdgeConnectionDriver:
                 self._descriptors.get(descriptor.cloud_name) == descriptor
                 and self._requests.get(descriptor.cloud_name) == request
             ):
+                _lwd_diag(
+                    "prepare skipped (already accepted) cloud=%s session=%s",
+                    descriptor.cloud_name,
+                    request.session,
+                )
                 return
+        _lwd_diag(
+            "prepare POST cloud=%s addr=%s:%s session=%s dp_indices=%s",
+            descriptor.cloud_name,
+            descriptor.coord_addr,
+            descriptor.coord_port,
+            request.session,
+            request.dp_indices,
+        )
         response = self._post_json(
             descriptor.coord_addr,
             descriptor.coord_port,
@@ -296,6 +315,12 @@ class LwdEdgeConnectionDriver:
             self._timeout_s,
         )
         status = response.get("status")
+        _lwd_diag(
+            "prepare response cloud=%s status=%s session=%s",
+            descriptor.cloud_name,
+            status,
+            response.get("session"),
+        )
         if status == "DRAINING" and response.get("session") != request.session:
             raise LwdCloudDrainingError(response["session"], request.session)
         if response.get("session") != request.session or status not in (
@@ -328,22 +353,66 @@ class LwdEdgeConnectionDriver:
                     raise ValueError("[LWD] connection reused with another session")
                 submit = False
         if submit:
+            _lwd_diag("connect submit key=%s session=%s", key, request.session)
             self._submit(command)
-        command.future.result(timeout=self._command_timeout_s)
+        started = time.monotonic()
+        try:
+            command.future.result(timeout=self._command_timeout_s)
+        except BaseException as exc:
+            _lwd_diag(
+                "connect key=%s FAILED after %.3fs %s: %r",
+                key,
+                time.monotonic() - started,
+                type(exc).__name__,
+                exc,
+            )
+            raise
+        _lwd_diag("connect key=%s ok in %.3fs", key, time.monotonic() - started)
 
     def on_ready(self, view: LwdEdgeView) -> None:
         with self._lock:
             if view.descriptor.cloud_name in self._activated:
+                _lwd_diag(
+                    "activate skipped (already activated) cloud=%s",
+                    view.descriptor.cloud_name,
+                )
                 return
             command = LwdEdgeCommand(
                 "activate", view.descriptor, self._requests[view.descriptor.cloud_name]
             )
+        _lwd_diag("activate submit cloud=%s", view.descriptor.cloud_name)
         self._submit(command)
-        command.future.result(timeout=self._command_timeout_s)
+        started = time.monotonic()
+        try:
+            command.future.result(timeout=self._command_timeout_s)
+        except BaseException as exc:
+            _lwd_diag(
+                "activate cloud=%s FAILED after %.3fs %s: %r",
+                view.descriptor.cloud_name,
+                time.monotonic() - started,
+                type(exc).__name__,
+                exc,
+            )
+            raise
+        _lwd_diag(
+            "activate cloud=%s ok in %.3fs",
+            view.descriptor.cloud_name,
+            time.monotonic() - started,
+        )
         with self._lock:
             self._activated.add(view.descriptor.cloud_name)
 
     def check_session(self, view: LwdEdgeView) -> LwdSessionVerdict:
+        verdict = self._check_session(view)
+        _lwd_diag(
+            "check_session cloud=%s session=%s verdict=%s",
+            view.descriptor.cloud_name,
+            view.session,
+            verdict,
+        )
+        return verdict
+
+    def _check_session(self, view: LwdEdgeView) -> LwdSessionVerdict:
         cloud_name = view.descriptor.cloud_name
         with self._lock:
             descriptor = self._descriptors.get(cloud_name)

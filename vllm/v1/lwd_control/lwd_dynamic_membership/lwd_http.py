@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -49,6 +50,22 @@ def _submit(callback: Callable[..., Any], *args: Any) -> asyncio.Future[Any]:
     return asyncio.get_running_loop().run_in_executor(None, callback, *args)
 
 
+# --- diagnostics (diag branch only) -------------------------------------- #
+def _diag_in(request: Request) -> float:
+    logger.warning("[LWD][diag] cloud <- %s %s", request.method, request.url.path)
+    return time.monotonic()
+
+
+def _diag_out(request: Request, started: float, status: int) -> None:
+    logger.warning(
+        "[LWD][diag] cloud -> %s %s status=%d in %.3fs",
+        request.method,
+        request.url.path,
+        status,
+        time.monotonic() - started,
+    )
+
+
 def create_lwd_dynamic_membership_app(
     cloud: LwdLocalCloud,
     *,
@@ -59,18 +76,27 @@ def create_lwd_dynamic_membership_app(
     app = FastAPI()
 
     @app.get("/v1/lwd/discovery")
-    async def discovery() -> Any:
+    async def discovery(request: Request) -> Any:
+        started = _diag_in(request)
         try:
-            return cloud.describe().discovery_dict()
+            payload = cloud.describe().discovery_dict()
         except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
+        _diag_out(request, started, 200)
+        return payload
 
     @app.get("/v1/lwd/descriptor")
-    async def descriptor() -> Any:
+    async def descriptor(request: Request) -> Any:
+        started = _diag_in(request)
         try:
             described = cloud.describe()
         except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
+        _diag_out(request, started, 200)
         return JSONResponse(
             described.to_dict(), headers={"ETag": f'"{described.descriptor_revision}"'}
         )
@@ -80,6 +106,7 @@ def create_lwd_dynamic_membership_app(
 
     @app.post("/v1/lwd/connections/prepare")
     async def prepare(request: Request) -> JSONResponse:
+        started = _diag_in(request)
         try:
             parsed = await parse(request)
             accepted = cloud.prepare(parsed)
@@ -94,24 +121,34 @@ def create_lwd_dynamic_membership_app(
             elif on_prepare is not None:
                 _submit(on_prepare, parsed).add_done_callback(_report_builder_result)
         except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
-        return JSONResponse(
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
+        response = JSONResponse(
             {"status": accepted.status.value, "session": accepted.session},
             status_code=200 if accepted.status is LwdSessionState.READY else 202,
         )
+        _diag_out(request, started, response.status_code)
+        return response
 
     @app.post("/v1/lwd/connections/status")
     async def status(request: Request) -> JSONResponse:
+        started = _diag_in(request)
         try:
             current = cloud.status(await parse(request))
         except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
-        return JSONResponse(
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
+        response = JSONResponse(
             {"status": current.status.value, "session": current.session}
         )
+        _diag_out(request, started, response.status_code)
+        return response
 
     @app.post("/v1/lwd/connections/release")
     async def release(request: Request) -> JSONResponse:
+        started = _diag_in(request)
         try:
             parsed = await parse(request)
             previous = cloud.status(parsed).status
@@ -122,10 +159,14 @@ def create_lwd_dynamic_membership_app(
             ):
                 _submit(on_release, parsed).add_done_callback(_report_builder_result)
         except (ValueError, LwdMembershipError) as exc:
-            return _error(exc)
-        return JSONResponse(
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
+        response = JSONResponse(
             {"status": state.value, "session": parsed.session}, status_code=202
         )
+        _diag_out(request, started, response.status_code)
+        return response
 
     return app
 
@@ -141,16 +182,25 @@ def _create_lwd_internal_membership_app(
     async def accept(
         request: Request, callback: LwdMembershipCallback | None
     ) -> JSONResponse:
+        started = _diag_in(request)
         try:
             parsed = LwdPrepareRequest.from_dict(await request.json())
         except (ValueError, TypeError) as exc:
-            return _error(exc)
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
         if callback is None:
-            return _error(ValueError("internal connection command is not configured"))
+            response = _error(
+                ValueError("internal connection command is not configured")
+            )
+            _diag_out(request, started, response.status_code)
+            return response
         _submit(callback, parsed).add_done_callback(_report_builder_result)
-        return JSONResponse(
+        response = JSONResponse(
             {"status": "PRECONNECTING", "session": parsed.session}, status_code=202
         )
+        _diag_out(request, started, response.status_code)
+        return response
 
     @app.post("/v1/lwd/internal/connections/prepare")
     async def prepare(request: Request) -> JSONResponse:
@@ -161,20 +211,25 @@ def _create_lwd_internal_membership_app(
         return await accept(request, on_release)
 
     async def report(request: Request, callback: Callable[[LwdDPReport], Any]) -> Any:
+        started = _diag_in(request)
         try:
             parsed = LwdDPReport.from_dict(await request.json())
             accepted = await _submit(callback, parsed)
         except (ValueError, TypeError, LwdMembershipError) as exc:
-            return _error(exc)
+            response = _error(exc)
+            _diag_out(request, started, response.status_code)
+            return response
         status = (
             accepted.status if isinstance(accepted, LwdPrepareResponse) else accepted
         )
-        return JSONResponse(
+        response = JSONResponse(
             {"status": status.value, "session": parsed.request.session},
             status_code=200
             if status in (LwdSessionState.READY, LwdSessionState.DOWN)
             else 202,
         )
+        _diag_out(request, started, response.status_code)
+        return response
 
     @app.post("/v1/lwd/internal/connections/ready")
     async def ready(request: Request) -> JSONResponse:

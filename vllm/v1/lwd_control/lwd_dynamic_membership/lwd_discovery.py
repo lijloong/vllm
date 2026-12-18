@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -36,11 +37,26 @@ if TYPE_CHECKING:
 LwdJsonGetter = Callable[[str, int, str, float], Mapping[str, Any]]
 LwdJsonPoster = Callable[[str, int, str, Mapping[str, Any], float], Mapping[str, Any]]
 
+# --- diagnostics (diag branch only) -------------------------------------- #
+# Watched addresses get a log line per HTTP request; every other target only
+# feeds the per-round scan summary. Override with VLLM_LWD_DIAG_ADDRS="a,b"
+# (an empty value disables the per-request lines).
+_LWD_DIAG_ADDRS = {
+    addr.strip()
+    for addr in os.environ.get("VLLM_LWD_DIAG_ADDRS", "190.32.1.2").split(",")
+    if addr.strip()
+}
+
+
+def _lwd_diag(message: str, *args: Any) -> None:
+    logging.getLogger(__name__).warning("[LWD][diag] " + message, *args)
+
 
 class LwdCloudScanner:
     def __init__(self, discovery: LwdDiscovery, get_json: LwdJsonGetter) -> None:
         self._discovery = discovery
         self._get_json = get_json
+        self._diag_errors: list[tuple[str, int, str, str]] = []
 
     @property
     def connect_concurrency(self) -> int:
@@ -48,8 +64,11 @@ class LwdCloudScanner:
 
     def scan_once(self) -> tuple[LwdCloudDescriptor, ...]:
         targets = self._targets()
+        self._diag_errors.clear()
+        workers = min(self._discovery.connect_concurrency, len(targets))
+        started = time.monotonic()
         with ThreadPoolExecutor(
-            max_workers=min(self._discovery.connect_concurrency, len(targets)),
+            max_workers=workers,
             thread_name_prefix="lwd-cloud-discovery",
         ) as executor:
             found = tuple(executor.map(self._describe, targets))
@@ -63,6 +82,18 @@ class LwdCloudScanner:
                     f"cloud name/boot conflict: {descriptor.cloud_name}"
                 )
             by_name[descriptor.cloud_name] = descriptor
+        from collections import Counter
+
+        _lwd_diag(
+            "scan targets=%d workers=%d elapsed=%.3fs found=%s error_kinds=%s "
+            "samples=%s",
+            len(targets),
+            workers,
+            time.monotonic() - started,
+            sorted(by_name),
+            dict(Counter(err[2] for err in self._diag_errors)),
+            self._diag_errors[:3],
+        )
         return tuple(by_name[name] for name in sorted(by_name))
 
     def _targets(self) -> tuple[tuple[str, int], ...]:
@@ -91,7 +122,10 @@ class LwdCloudScanner:
             if raw["coord_addr"] != addr or raw["coord_port"] != port:
                 raise ValueError("[LWD] cloud discovery endpoint mismatch")
             described = self._get_json(addr, port, "/v1/lwd/descriptor", timeout)
-        except (OSError, TimeoutError):
+        except (OSError, TimeoutError) as exc:
+            self._diag_errors.append(
+                (addr, port, type(exc).__name__, str(exc)[:120])
+            )
             return None
         descriptor = LwdCloudDescriptor.from_dict(described)
         for field in LwdCloudDescriptor.discovery_fields:
@@ -102,8 +136,29 @@ class LwdCloudScanner:
 
 def lwd_get_json(addr: str, port: int, path: str, timeout: float) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
-    with urlopen(f"http://{host}:{port}{path}", timeout=timeout) as response:
-        payload = json.load(response)
+    url = f"http://{host}:{port}{path}"
+    started = time.monotonic()
+    try:
+        with urlopen(url, timeout=timeout) as response:
+            payload = json.load(response)
+    except BaseException as exc:
+        if addr in _LWD_DIAG_ADDRS:
+            _lwd_diag(
+                "GET %s FAILED after %.3fs timeout=%.1fs %s: %r",
+                url,
+                time.monotonic() - started,
+                timeout,
+                type(exc).__name__,
+                exc,
+            )
+        raise
+    if addr in _LWD_DIAG_ADDRS:
+        _lwd_diag(
+            "GET %s ok in %.3fs keys=%s",
+            url,
+            time.monotonic() - started,
+            sorted(payload) if isinstance(payload, dict) else type(payload).__name__,
+        )
     if not isinstance(payload, dict):
         raise ValueError("[LWD] membership response must be a JSON object")
     return payload
@@ -113,14 +168,37 @@ def lwd_post_json(
     addr: str, port: int, path: str, payload: Mapping[str, Any], timeout: float
 ) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
+    url = f"http://{host}:{port}{path}"
     request = Request(
-        f"http://{host}:{port}{path}",
+        url,
         data=json.dumps(payload, separators=(",", ":")).encode(),
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=timeout) as response:
-        result = json.load(response)
+    started = time.monotonic()
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", None)
+            result = json.load(response)
+    except BaseException as exc:
+        if addr in _LWD_DIAG_ADDRS:
+            _lwd_diag(
+                "POST %s FAILED after %.3fs timeout=%.1fs %s: %r",
+                url,
+                time.monotonic() - started,
+                timeout,
+                type(exc).__name__,
+                exc,
+            )
+        raise
+    if addr in _LWD_DIAG_ADDRS:
+        _lwd_diag(
+            "POST %s ok in %.3fs status=%s body=%s",
+            url,
+            time.monotonic() - started,
+            status,
+            result,
+        )
     if not isinstance(result, dict):
         raise ValueError("[LWD] membership response must be a JSON object")
     return result
@@ -181,7 +259,9 @@ class LwdEdgeDiscovery:
 
     def run_once(self) -> tuple[str, ...]:
         if self._closed:
+            _lwd_diag("run_once skipped: closed=True")
             return ()
+        _lwd_diag("run_once start")
         now = self._monotonic()
         self._reap_releases()
         descriptors = self._scanner.scan_once()
@@ -222,6 +302,12 @@ class LwdEdgeDiscovery:
                     attempts,
                     retry_in,
                     exc,
+                )
+            else:
+                _lwd_diag(
+                    "preconnect ok cloud=%s elapsed=%.3fs",
+                    descriptor.cloud_name,
+                    self._monotonic() - started_at,
                 )
         for cloud_name in tuple(self._membership.discovered_clouds):
             if cloud_name in present:
