@@ -14,7 +14,7 @@ from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from ipaddress import ip_network
 from typing import TYPE_CHECKING, Any, Protocol
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 from .lwd_protocol import (
     LwdCloudDescriptor,
@@ -35,6 +35,17 @@ if TYPE_CHECKING:
 
 LwdJsonGetter = Callable[[str, int, str, float], Mapping[str, Any]]
 LwdJsonPoster = Callable[[str, int, str, Mapping[str, Any], float], Mapping[str, Any]]
+
+_MEMBERSHIP_OPENER = build_opener(ProxyHandler({}))
+"""Opener for every membership request, with proxying switched off.
+
+Discovery, PREPARE, STATUS and RELEASE only ever address a cloud's own
+coordination listener inside the deployment, and the data plane they set up
+(UCX over RoCE) cannot traverse an HTTP proxy either. A host environment that
+exports http_proxy/https_proxy would otherwise send these requests to that
+proxy, which cannot reach the cloud: every scan target then times out and the
+edge adopts nothing, with no error beyond a swallowed timeout.
+"""
 
 
 class LwdCloudScanner:
@@ -102,7 +113,9 @@ class LwdCloudScanner:
 
 def lwd_get_json(addr: str, port: int, path: str, timeout: float) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
-    with urlopen(f"http://{host}:{port}{path}", timeout=timeout) as response:
+    with _MEMBERSHIP_OPENER.open(
+        f"http://{host}:{port}{path}", timeout=timeout
+    ) as response:
         payload = json.load(response)
     if not isinstance(payload, dict):
         raise ValueError("[LWD] membership response must be a JSON object")
@@ -119,7 +132,7 @@ def lwd_post_json(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(request, timeout=timeout) as response:
+    with _MEMBERSHIP_OPENER.open(request, timeout=timeout) as response:
         result = json.load(response)
     if not isinstance(result, dict):
         raise ValueError("[LWD] membership response must be a JSON object")
