@@ -137,6 +137,14 @@ class LwdCloudScanner:
 def lwd_get_json(addr: str, port: int, path: str, timeout: float) -> Mapping[str, Any]:
     host = f"[{addr}]" if ":" in addr else addr
     url = f"http://{host}:{port}{path}"
+    if addr in _LWD_DIAG_ADDRS:
+        import socket as _socket
+
+        try:
+            infos = _socket.getaddrinfo(addr, port, 0, _socket.SOCK_STREAM)
+        except Exception as exc:  # noqa: BLE001
+            infos = repr(exc)
+        _lwd_diag("GET %s addrinfo=%s", url, infos)
     started = time.monotonic()
     try:
         with urlopen(url, timeout=timeout) as response:
@@ -261,7 +269,13 @@ class LwdEdgeDiscovery:
         if self._closed:
             _lwd_diag("run_once skipped: closed=True")
             return ()
-        _lwd_diag("run_once start")
+        import urllib.request as _urlrequest
+
+        _lwd_diag(
+            "run_once start proxies=%s env_proxy=%s",
+            _urlrequest.getproxies(),
+            {k: v for k, v in os.environ.items() if "proxy" in k.lower()},
+        )
         now = self._monotonic()
         self._reap_releases()
         descriptors = self._scanner.scan_once()
