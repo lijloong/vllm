@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 
 from .lwd_discovery import (
     LwdEdgeDiscovery,
@@ -229,7 +229,7 @@ class LwdStaticEdgeSharePlanRuntime:
         for link in self._topology.instance_links:
             self._create_link(link.edge, link.cloud)
         self._start_plan_watcher()
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] static edge_share plan runtime started: edges=%s",
             [link.edge for link in self._topology.instance_links],
         )
@@ -445,7 +445,7 @@ class LwdStaticEdgeSharePlanRuntime:
         self._runtime.set_topology(new_topology)
         for link in update.added_links:
             self._create_link(link.edge, link.cloud)
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] static edge_share plan applied: +%s -%s",
             [link.edge for link in update.added_links],
             [link.edge for link in update.removed_links],

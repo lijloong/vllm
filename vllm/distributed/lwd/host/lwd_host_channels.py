@@ -53,7 +53,7 @@ from vllm.config.lwd.topology import (
     LwdQosDataPlane,
 )
 from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import ucx_channel as _ucx_backend
 from vllm.v1.lwd_comm.data_comm.ucx_channel import LwdUcxListener
 from vllm.v1.lwd_comm.lwd_up_payload import hash_layer_count
@@ -314,7 +314,7 @@ def _resolve_up_block_mb() -> int:
     # Keep this record format stable: the log-analysis tooling parses it.
     for warning in plan.warnings:
         lwd_logger.warning("[LWD][ucx-block] %s", warning)
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD][ucx-block] model_type=%s max_num_batched_tokens=%d "
         "per_token=%d raw=%.1fMiB auto=%dMiB source=%s up_buffer_size=%d",
         plan.model_type or "<unknown>",
@@ -563,12 +563,12 @@ def lwd_init_host_channels() -> None:
     for listener in _UCX_LISTENERS.values():
         listener.start()
     if role == "cloud" and _sidecar:
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] host sidecar deployment: listeners owned by the transport "
             "daemon (ports %s)",
             sorted(data_ports),
         )
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD] host data-plane links created for role=%s instance=%s "
         "dp_rank=%d tp_rank=%d (ios=%s)",
         role,
@@ -584,7 +584,7 @@ def lwd_init_host_channels() -> None:
         # deadlock a cloud-first deployment within the warmup timeout).
         lwd_warm_up_host_channels()
     else:
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] host cloud listener ready; waiting for %d edge link(s) "
             "asynchronously",
             len(_UCX_IOS),
@@ -780,8 +780,7 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # Rare success event (once per runtime connection): kept at error so
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
-        "[LWD] runtime link built: connection %s -> %s:%s "
-        "(role=%s, host total %d MiB)",
+        "[LWD] runtime link built: connection %s -> %s:%s (role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,
@@ -879,9 +878,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
 
         timeout = max(5.0, _HS_TIMEOUT_S + 5.0)
     if not _UCX_IOS:
-        lwd_file_logger.info(
-            "[LWD] host data-plane: no local links (non-endpoint process)"
-        )
+        lwd_logger.info("[LWD] host data-plane: no local links (non-endpoint process)")
         return
     import time as _time
 
@@ -923,7 +920,7 @@ def lwd_warm_up_host_channels(timeout: float | None = None) -> None:
                 for e, c, d, ch, op in not_ready
             ),
         )
-    lwd_file_logger.info(
+    lwd_logger.info(
         "[LWD][handshake] OK data_plane=host links=%d ready=%d %.1fms "
         "(edge-side wait_ready only, elastic partial start)",
         len(_UCX_IOS),

@@ -240,8 +240,8 @@ def test_edge_add_request_communication_in_engine():
     assert "def lwd_edge_notify_request" not in edge_sched
 
 
-def test_edge_batch_queue_depth_is_two():
-    """批队列深度 = 2(评审定值;性能验证在真机环境补)。"""
+def test_edge_batch_queue_depth_is_three():
+    """批队列深度 = 3(eb0f46a2a1 定值: 2 之外为 UNEMBED 预留一个槽位)。"""
     import regex as re
 
     edge_engine = (
@@ -253,4 +253,4 @@ def test_edge_batch_queue_depth_is_two():
     ).read_text()
     match = re.search(r"^LWD_EDGE_BATCH_QUEUE_DEPTH\s*=\s*(\d+)", edge_engine, re.M)
     assert match is not None
-    assert int(match.group(1)) == 2
+    assert int(match.group(1)) == 3

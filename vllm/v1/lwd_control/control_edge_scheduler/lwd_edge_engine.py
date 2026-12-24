@@ -6,8 +6,9 @@ each cloud's scheduling limits and the request entry (edge admission +
 announcement to the routed cloud DP rank; communication stays in the engine).
 
 Stepping is the native step_with_batch_queue, adapted at construction: host
-comm sizes the queue for dynamic scale-out (max instances x 2 slots), device
-comm uses a depth-3 queue with one slot dynamically reserved for UNEMBED;
+comm sizes the queue for dynamic scale-out (max instances x 2 slots) and
+device comm keeps a depth-3 queue; both reserve one slot for UNEMBED
+whenever a DOWN notification is pending (_lwd_embed_queue_has_capacity);
 is_pooling_model=True (no native sample_tokens) and an executor proxy (a
 normally completed batch returning None becomes a placeholder).
 
@@ -28,7 +29,7 @@ from vllm.config.lwd import LwdConnectionId, LwdTopologyIncrement
 from vllm.config.lwd.topology import LwdDPConnection
 from vllm.distributed.lwd.lwd_payload_scrambler import lwd_register_scramble_peer
 from vllm.exceptions import VLLMValidationError
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.outputs import RequestError
 from vllm.v1.core.sched.output import LwdBatchType
 from vllm.v1.engine import (
@@ -123,16 +124,20 @@ from vllm.v1.worker.lwd_edge.lwd_edge_mm_cache import (
     vision_token_bytes,
 )
 
-# Device comm reserves the last of three slots for UNEMBED when DOWN is
-# pending. Without DOWN, EMBED can use all three.
+# Both comm modes reserve the last queue slot for UNEMBED when a DOWN is
+# pending (_lwd_embed_queue_has_capacity); without DOWN, EMBED can use
+# every slot. Device comm keeps the fixed depth-3 baseline.
 LWD_EDGE_BATCH_QUEUE_DEPTH = 3
 # Host comm (UCX) scales the instance count dynamically, so the queue is
 # sized once for the maximum deployment instead of the assembly-time
 # connection count: LWD_EDGE_HOST_MAX_INSTANCES x slots. 2 slots is the
-# per-connection
-# end-to-end window (the cloud's early-recv pump caps in-flight UP chunks
-# per connection at 2); deeper per-connection queuing only accumulates
-# behind its backpressure.
+# per-connection end-to-end window (the cloud's early-recv pump caps
+# in-flight UP chunks per connection at 2); deeper per-connection queuing
+# only accumulates behind its backpressure. The reservation matters more,
+# not less, on this shared queue: on host comm the cloud decodes
+# autonomously and keeps sending DOWN frames, so a DOWN starved behind the
+# prefill backlog also piles up unreceived frames on the UCX early store,
+# which drops the oldest ones silently past its cap.
 LWD_EDGE_HOST_MAX_INSTANCES = 4
 LWD_EDGE_HOST_SLOTS_PER_INSTANCE = 2
 LWD_PREFIX_READY_TIMEOUT_S = 60.0
@@ -234,7 +239,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
         self._lwd_cloud_params: dict[LwdConnectionId, LwdCloudParamsNotify] = {}
         gateway = self.lwd_config.topology.gateway
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[LWD] coordination mode=%s gateway_url=%s",
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
@@ -315,14 +320,14 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         # zero engine logs by design — this line is how you tell that
         # state apart from a stuck engine thread.
         if plan_mode:
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[edge] static edge_share plan runtime active "
                 "(scene=edge_share data_plane_comm=host "
                 "data_plane_host.deployment=in_process); starts with zero "
                 "active pairs and the member runtime admits each cloud when ready"
             )
         else:
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[edge] waiting for cloud handshakes: %d planned connections "
                 "(timeout %.0fs)",
                 len(self.lwd_config.initial_connections),
@@ -384,7 +389,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_edge_discovery(self)
             )
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[edge] engine assembled: %d cloud DP ranks, native batch-queue "
             "stepping depth=%d",
             len(self._lwd_clouds),
@@ -553,8 +558,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
 
     def _lwd_embed_queue_has_capacity(self) -> bool:
-        if self.lwd_config.topology.is_host_comm:
-            return True
+        """True when EMBED may still claim a queue slot; the last free slot
+        is reserved for UNEMBED whenever a DOWN notification is pending
+        (both comm modes)."""
         batch_queue = self.batch_queue
         assert batch_queue is not None
         remaining = self.batch_queue_size - len(batch_queue)
@@ -758,7 +764,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 f"cloud={remote}; a mismatch makes the cloud hold prefills "
                 "behind decodes forever, so start both sides with the same values"
             )
-        lwd_file_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
+        lwd_logger.info("[cloud-params] %s limits verified: %s", dp_idx, local)
 
     def _lwd_send_to_cloud(
         self,
