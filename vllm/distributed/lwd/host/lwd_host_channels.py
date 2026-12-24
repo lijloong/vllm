@@ -328,15 +328,6 @@ def _resolve_up_block_mb() -> int:
     return plan.up_block_mb
 
 
-# Per-rank host data-plane memory budget in MiB: an advisory reference for
-# the RUNTIME link path only -- each dynamically established link accounts
-# its blocks against it and exceeding it logs a loud warning but never
-# refuses the link (capacity is the deployment's own decision). There is
-# no startup estimate: with dynamic membership an init-time total is
-# meaningless (links land one by one through lwd_add_runtime_connection).
-_HOST_MEM_BUDGET_MB = 12 * 1024
-
-
 def _ensure_cloud_listener(
     conn: LwdDPConnection, addr: str, port: int, backend: str = "uct"
 ) -> LwdUcxListener:
@@ -506,9 +497,9 @@ def lwd_init_host_channels() -> None:
     # A cloud engine owns exactly one DP (its own); ONE edge engine serves every
     # DP connection of its instance, so it holds them all no matter what its own
     # (always 0) DP index says. TP rank 0 is the endpoint process of each
-    # connection; the other TP ranks own no IO. No startup memory estimate:
-    # links are established dynamically (the runtime path accounts each
-    # one against the per-rank guideline as it lands).
+    # connection; the other TP ranks own no IO. No startup memory
+    # estimate: links are established dynamically (the runtime path keeps a
+    # running total per link for the link-built log).
     local_conns = [
         conn
         for conn in connections
@@ -726,8 +717,8 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     """The runtime half of ``lwd_init_host_channels`` (elastic scale-out):
     one connection's two UCX links, callable mid-run on the engine thread
     once the topology watch detected the addition. Refuses — never raises
-    — on an uninitialized plane, a missing data_port, a missing shared
-    listener (cloud), or a budget shortfall; a refusal keeps the
+    — on an uninitialized plane, a missing data_port, or a missing shared
+    listener (cloud); a refusal keeps the
     connection control-plane only (the engine retries on the next
     topology change). Idempotent: an already-built connection reports
     True.
@@ -780,17 +771,6 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
         plan.up_buffer_count * plan.up_block_mb
         + plan.down_buffer_count * plan.down_block_mb
     )
-    if _ALLOCATED_MB + pair_mb > _HOST_MEM_BUDGET_MB:
-        # advisory: same policy as the init gate -- over-budget warns but
-        # does not refuse the link (capacity is the deployment's decision)
-        lwd_logger.error(
-            "[LWD] runtime link %s EXCEEDS the %dMiB per-rank guideline: "
-            "the budget would reach %d MiB -- proceeding anyway; verify "
-            "host memory",
-            conn.connection_id,
-            _HOST_MEM_BUDGET_MB,
-            _ALLOCATED_MB + pair_mb,
-        )
     try:
         _build_connection_ios(conn, listener, plan)
     except Exception:
@@ -801,13 +781,12 @@ def lwd_add_runtime_connection(conn: LwdDPConnection) -> bool:
     # error-only deployments still see the data-plane build.
     lwd_logger.error(
         "[LWD] runtime link built: connection %s -> %s:%s "
-        "(role=%s, host budget %d/%d MiB)",
+        "(role=%s, host total %d MiB)",
         conn.connection_id,
         conn.cloud.addr,
         conn.cloud.data_port,
         plan.role,
         _ALLOCATED_MB,
-        _HOST_MEM_BUDGET_MB,
     )
     return True
 
