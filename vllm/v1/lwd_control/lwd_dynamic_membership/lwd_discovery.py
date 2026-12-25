@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import http.client
 import json
-from vllm.lwd_logger import lwd_logger
 import threading
 import time
 import urllib.request
@@ -17,6 +16,8 @@ from dataclasses import dataclass
 from ipaddress import ip_network
 from typing import TYPE_CHECKING, Any, Protocol
 from urllib.request import Request, urlopen
+
+from vllm.lwd_logger import lwd_logger
 
 from .lwd_protocol import (
     LwdCloudDescriptor,
