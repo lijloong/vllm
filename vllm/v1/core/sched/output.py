@@ -420,3 +420,4 @@ class GrammarOutput:
     # the first -1 placeholder with the all-permissive `_full_mask`, so drafts
     # from this index on must not be accepted. None invalidates every draft.
     num_acceptable_drafts: list[int] | None = None
+    use_xgrammar_apply: bool = True

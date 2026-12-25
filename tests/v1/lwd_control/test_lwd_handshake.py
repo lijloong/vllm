@@ -130,6 +130,66 @@ def test_edge_handshake_rejects_mismatched_runner_kind() -> None:
         )
 
 
+def test_cloud_rejects_mixed_edge_when_its_capability_is_disabled() -> None:
+    cloud = LwdCloudHandshake(
+        instance_id=2, dp_rank=0, dp_size=1, mixed_structured_output=False
+    )
+    hello = _hello()
+    hello.mixed_structured_output = True
+
+    decision = cloud.on_hello(
+        lwd_edge_identity(hello.instance_id, hello.dp_rank, hello.session_id), hello
+    )
+
+    assert isinstance(decision.reply, LwdLinkReject)
+    assert "mixed_structured_output" in decision.reply.reason
+    assert decision.registered is None
+
+
+def test_cloud_capability_may_exceed_edge_capability() -> None:
+    cloud = LwdCloudHandshake(
+        instance_id=2, dp_rank=0, dp_size=1, mixed_structured_output=True
+    )
+
+    decision = cloud.on_hello(lwd_edge_identity(3, 0, "session-a"), _hello())
+
+    assert isinstance(decision.reply, LwdLinkAccept)
+    assert decision.reply.mixed_structured_output is True
+    assert decision.registered is not None
+
+
+def test_edge_rejects_accept_without_its_required_mixed_capability() -> None:
+    hello = _hello()
+    hello.mixed_structured_output = True
+    handshake = LwdEdgeHandshake(hello, 0.1)
+    accept = LwdLinkAccept(
+        link_version=LWD_LINK_PROTOCOL_VERSION,
+        instance_id=7,
+        dp_rank=0,
+        dp_size=1,
+        session_id="session-a",
+        boot_id="boot-7",
+    )
+
+    with pytest.raises(LwdHandshakeError, match="mixed_structured_output"):
+        handshake.on_reply(accept)
+
+
+def test_dynamic_handshake_enforces_mixed_capability() -> None:
+    cloud = LwdCloudHandshake(instance_id="cloud-a", dp_rank=0, dp_size=1)
+    registration = _dynamic_registration(1)
+    cloud.allow_dynamic_edge(registration)
+    hello = _dynamic_hello(registration)
+    hello.mixed_structured_output = True
+
+    decision = cloud.on_hello(
+        lwd_edge_identity(hello.instance_id, 0, hello.session_id), hello
+    )
+
+    assert isinstance(decision.reply, LwdLinkReject)
+    assert decision.registered is None
+
+
 def test_cloud_handshake_returns_multiple_stale_peers_in_identity_order() -> None:
     cloud = LwdCloudHandshake(instance_id=2, dp_rank=0, dp_size=1)
     registered = []

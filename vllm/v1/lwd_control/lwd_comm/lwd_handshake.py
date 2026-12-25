@@ -95,6 +95,10 @@ class LwdEdgeHandshake:
             raise LwdHandshakeError(
                 f"accept runner_kind {msg.runner_kind} != edge {self._runner_kind}"
             )
+        if self.hello.mixed_structured_output and not msg.mixed_structured_output:
+            raise LwdHandshakeError(
+                "accept mixed_structured_output=False does not satisfy edge=True"
+            )
         if self.hello.link_version == LWD_DYNAMIC_LINK_PROTOCOL_VERSION:
             expected_fence = (
                 self.hello.cloud_name,
@@ -147,6 +151,7 @@ class LwdCloudHandshake:
         boot_id: str = "",
         expected_edge_ids: tuple[LwdInstanceId, ...] = (),
         runner_kind: LwdRunnerKind = "v1",
+        mixed_structured_output: bool = False,
     ) -> None:
         self._instance_id = instance_id
         self._dp_rank = dp_rank
@@ -154,6 +159,7 @@ class LwdCloudHandshake:
         self._boot_id = boot_id
         self._expected_edge_ids = frozenset(expected_edge_ids)
         self._runner_kind = runner_kind
+        self._mixed_structured_output = mixed_structured_output
         self._dynamic = isinstance(instance_id, str)
         self._registrations: dict[tuple[str, str, str], LwdLinkRegistration] = {}
         self._sessions_by_identity: dict[bytes, _LwdEdgeSession] = {}
@@ -237,6 +243,8 @@ class LwdCloudHandshake:
         return LwdCloudHandshakeDecision(self._accept(hello), registered=peer)
 
     def _mismatch_reason(self, identity: bytes, hello: LwdLinkHello) -> str | None:
+        if hello.mixed_structured_output and not self._mixed_structured_output:
+            return "edge mixed_structured_output=True requires cloud capability"
         if self._dynamic:
             return self._dynamic_mismatch_reason(identity, hello)
         if not isinstance(hello.instance_id, int):
@@ -341,4 +349,5 @@ class LwdCloudHandshake:
             cloud_boot_id=hello.cloud_boot_id,
             descriptor_revision=hello.descriptor_revision,
             capability_digest=hello.capability_digest,
+            mixed_structured_output=self._mixed_structured_output,
         )

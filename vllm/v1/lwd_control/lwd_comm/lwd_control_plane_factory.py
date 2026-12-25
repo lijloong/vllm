@@ -146,6 +146,7 @@ def _lwd_cloud_spec(
         # (a fresh value per start) and advertised in every accept.
         boot_id=generation,
         runner_kind=runner_kind,
+        mixed_structured_output=lwd_config.topology.feature_ctrl.mixed_structured_output,
     )
 
 
@@ -192,6 +193,7 @@ def _lwd_edge_spec(
         runtime_links=lwd_config.topology.is_static_edge_share_plan,
         config=lwd_config.topology.control_plane,
         runner_kind=runner_kind,
+        mixed_structured_output=lwd_config.topology.feature_ctrl.mixed_structured_output,
         ctrl_tos=lwd_ctrl_tos(lwd_config),
         # This edge engine process's generation, wired in by the engine
         # (a fresh value per start) and carried in every hello.
