@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """[backend=ucp] host-to-host UCX transport library (UHC1 protocol family).
 
@@ -83,7 +83,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.logger import init_logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
 from vllm.v1.lwd_comm.data_comm.uct import (
@@ -105,9 +104,7 @@ from vllm.v1.lwd_comm.data_comm.ucx_ucp import (
     _require_ucp,
     _SendCb,
 )
-from vllm.v1.lwd_fault_injection import lwd_recv_drop
 
-logger = init_logger(__name__)
 
 class LwdHostDoneEvent:
     """Completion event for a send future (host side, device-agnostic).
@@ -217,7 +214,6 @@ class LwdUcxConfig:
     # acquire_staging/release_staging) and no
     # wildcard is posted -- one-way "send only"
     # channels.
-    slot_send_timeout_s: float = 120.0
 
 
 # tag bit layout: the low 61 bits belong to the application, the top 2 bits
@@ -414,8 +410,6 @@ class LwdUcxOp:
         "op_id",
         "cancelled",
         "link_broken",
-        "slot_defer_started_s",
-        "slot_blocking_tag",
     )
 
     def __init__(
@@ -438,8 +432,6 @@ class LwdUcxOp:
         self.op_id = id(self)
         self.cancelled = False
         self.link_broken = False
-        self.slot_defer_started_s: float | None = None
-        self.slot_blocking_tag: int | None = None
 
     def _finish(
         self,
@@ -543,7 +535,6 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._slot_send_timeout_s = c.slot_send_timeout_s
         self._n_blocks = max(2, int(c.n_blocks))
         self._put_thresh = max(0, int(c.put_thresh))
         # UCT-level config injection (see _ChanLink: read, modify, init): keys are
@@ -1563,21 +1554,6 @@ class LwdUcxChannel:
 
     # ---------------- RMA put: one-sided write + doorbell/ACK --------- #
 
-    def _finish_slot_timeout(self, op: LwdUcxOp, slot: int) -> None:
-        blocking_tag = op.slot_blocking_tag
-        error = RuntimeError(
-            f"send seqno {op.tag} timed out after {self._slot_send_timeout_s:.1f}s "
-            f"waiting for slot {slot} ACK from seqno {blocking_tag}"
-        )
-        logger.error("[ucx-chan] %s %s", self._name, error)
-        self._slot_wait_logged.discard((slot, op.tag))
-        op._finish(error=error)
-        if (
-            blocking_tag is not None
-            and self._slot_acked.get(slot, -1) < blocking_tag
-        ):
-            self._fail_all_pending(error)
-
     def _put_send(
         self,
         link: _ChanLink,
@@ -1601,13 +1577,6 @@ class LwdUcxChannel:
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
         ):
-            now = time.monotonic()
-            if op.slot_defer_started_s is None:
-                op.slot_defer_started_s = now
-                op.slot_blocking_tag = self._slot_last[slot]
-            elif now - op.slot_defer_started_s >= self._slot_send_timeout_s:
-                self._finish_slot_timeout(op, slot)
-                return
             wait_key = (slot, tag)
             if wait_key not in self._slot_wait_logged:
                 self._slot_wait_logged.add(wait_key)
@@ -1632,8 +1601,6 @@ class LwdUcxChannel:
                 self._slot_acked.get(slot, -1),
             )
         self._slot_last[slot] = tag
-        op.slot_defer_started_s = None
-        op.slot_blocking_tag = None
         req = link.put_nb(
             addr,
             size,
@@ -1790,17 +1757,13 @@ class LwdUcxChannel:
         # re-post
         data = bytes(memoryview(blk.buf)[:length])
         self._post_data(blk)
-        tag = sender_tag & _TAG_USER_MAX
-        if not self._recv_drop_requested(tag):
-            self._deliver(tag, data)
+        self._deliver(sender_tag & _TAG_USER_MAX, data)
 
     def _on_doorbell(self, tag: int, size: int) -> None:
         """Doorbell: the data is already in this side's slot
         blocks[tag % n]. Copying it out completes consumption, then ACK
         -- skipping the ACK would wedge the sender's slot gating for
         good."""
-        if self._recv_drop_requested(tag):
-            return
         try:
             if size > self._block_bytes:
                 raise ConnectionError(
@@ -1950,15 +1913,6 @@ class LwdUcxChannel:
                 lwd_logger.exception(
                     "[ucx-chan] %s early-frame callback failed", self._name
                 )
-
-    def _recv_drop_requested(self, tag: int) -> bool:
-        if tag in self._recv_tombstones:
-            return False
-        return lwd_recv_drop.should_drop_data(
-            channel=getattr(self, "lwd_recv_drop_channel", None),
-            seqno=tag,
-            connection=getattr(self, "lwd_recv_drop_connection", None),
-        )
 
     def _settle(self, op: LwdUcxOp, data: bytes) -> None:
         if op._into_addr:

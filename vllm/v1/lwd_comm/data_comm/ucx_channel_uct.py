@@ -72,8 +72,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.logger import init_logger
-from vllm.lwd_logger import lwd_file_logger, lwd_logger
+from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
 from vllm.v1.lwd_comm.data_comm.uct import (
     _UCS_OK,
@@ -91,9 +90,7 @@ from vllm.v1.lwd_comm.data_comm.uct_link import (
     parse_caps_mtu,
 )
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
-from vllm.v1.lwd_fault_injection import lwd_recv_drop
 
-logger = init_logger(__name__)
 
 class LwdHostDoneEvent:
     """Completion event for a send future (host side, device-agnostic).
@@ -197,7 +194,6 @@ class LwdUcxConfig:
     pool_staging: bool = False
     bind_host: str = ""
     dp_addr: str = ""
-    slot_send_timeout_s: float = 120.0
 
 
 # --------------------------------------------------------------------- #
@@ -366,8 +362,6 @@ class LwdUcxOp:
         "op_id",
         "cancelled",
         "link_broken",
-        "slot_defer_started_s",
-        "slot_blocking_tag",
     )
 
     def __init__(
@@ -390,8 +384,6 @@ class LwdUcxOp:
         self.op_id = id(self)
         self.cancelled = False
         self.link_broken = False
-        self.slot_defer_started_s: float | None = None
-        self.slot_blocking_tag: int | None = None
 
     def _finish(
         self,
@@ -449,7 +441,6 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
-        self._slot_send_timeout_s = c.slot_send_timeout_s
         self._n_blocks = max(2, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
@@ -874,7 +865,7 @@ class LwdUcxChannel:
         # every stage below logs its own completion, and the except logs
         # the full traceback: the supervisor retries silently otherwise
         # and a half-built link leaves no trace of WHY
-        lwd_file_logger.info(
+        lwd_logger.info(
             "[ucx-chan][hs] %s: building link towards %s:%d",
             self._name,
             host,
@@ -931,7 +922,7 @@ class LwdUcxChannel:
             if self._cfg_traffic_class is not None:
                 _sock.c_set_tos(fd, self._cfg_traffic_class)
             _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: TCP connected to %s:%d",
                 self._name,
                 host,
@@ -948,7 +939,7 @@ class LwdUcxChannel:
                 link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: hello sent (%d bytes, %d slots)",
                 self._name,
                 len(mine),
@@ -960,7 +951,7 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -978,7 +969,7 @@ class LwdUcxChannel:
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
             link.connect_peer(caps)
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up",
                 self._name,
             )
@@ -1033,7 +1024,7 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: peer hello parsed (serve: max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -1058,7 +1049,7 @@ class LwdUcxChannel:
             link.peer_am_max = peer_am
             link.set_peer_caps(n_slots, caps)
             link.connect_peer(caps)
-            lwd_file_logger.info(
+            lwd_logger.info(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up (serve)",
                 self._name,
             )
@@ -1211,7 +1202,7 @@ class LwdUcxChannel:
                 tag, addr, rkey_len = _tgt_hdr_parse(hdr)
                 rkey = _hs_recv_exact(fd, rkey_len) if rkey_len else b""
                 link.add_peer_target(tag, addr, rkey)
-                lwd_file_logger.info(
+                lwd_logger.info(
                     "[ucx-chan][tgt] %s peer target tag=%d addr=%#x "
                     "(direct put enabled)",
                     self._name,
@@ -1455,24 +1446,6 @@ class LwdUcxChannel:
                 return self._pool.blocks[idx]
         return None
 
-    def _finish_slot_timeout(self, op: LwdUcxOp, slot: int) -> None:
-        blocking_tag = op.slot_blocking_tag
-        error = RuntimeError(
-            f"send seqno {op.tag} timed out after {self._slot_send_timeout_s:.1f}s "
-            f"waiting for slot {slot} ACK from seqno {blocking_tag}"
-        )
-        logger.error("[ucx-chan] %s %s", self._name, error)
-        self._slot_wait_logged.discard((slot, op.tag))
-        self._send_ops.discard(op)
-        op._finish(error=error)
-        # The current frame was never posted. If its original blocker is still
-        # unresolved, no later send on this slot can be safe either.
-        if (
-            blocking_tag is not None
-            and self._slot_acked.get(slot, -1) < blocking_tag
-        ):
-            self._fail_all_pending(error)
-
     def _put_send(
         self,
         link: _Link,
@@ -1541,8 +1514,6 @@ class LwdUcxChannel:
                 self._slot_acked.get(slot, -1),
             )
         self._slot_last[slot] = tag
-        op.slot_defer_started_s = None
-        op.slot_blocking_tag = None
         # stripe the frame across the ep set (UCP lane semantics: lane i
         # rides path i); the slot rotates the starting ep so concurrent
         # slots start on different QPs; the receiving side is
@@ -1581,8 +1552,6 @@ class LwdUcxChannel:
             self._retire_recv_tombstone(retire_tag, epoch)
             return
         user_tag = tag & _TAG_USER_MAX
-        if self._recv_drop_requested(user_tag):
-            return
         self._deliver(user_tag, data)
 
     def _settle_targeted(self, tag: int, size: int) -> None:
@@ -1619,19 +1588,10 @@ class LwdUcxChannel:
         copy -- the pending recv_into op is already satisfied); the slot
         path copies out of the pool block and ACKs."""
         if targeted:
-            if self._recv_drop_requested(tag):
-                return
             self._settle_targeted(tag, size)
             return
-        drop_ack = False
         try:
             if tag in self._recv_tombstones:
-                return
-            # Drop before either the fast (pending recv, slot view) or the
-            # early-store branch below.  Also skip the ACK so the sender's
-            # slot gating sees the same loss the receiver sees.
-            if self._recv_drop_requested(tag):
-                drop_ack = True
                 return
             if size > self._block_bytes:
                 raise ConnectionError(
@@ -1667,17 +1627,8 @@ class LwdUcxChannel:
             self._fail_all_pending(exc)
             return
         finally:
-            if not self._broken and not drop_ack:
+            if not self._broken:
                 self._send_ack(tag)
-
-    def _recv_drop_requested(self, tag: int) -> bool:
-        if tag in self._recv_tombstones:
-            return False
-        return lwd_recv_drop.should_drop_data(
-            channel=getattr(self, "lwd_recv_drop_channel", None),
-            seqno=tag,
-            connection=getattr(self, "lwd_recv_drop_connection", None),
-        )
 
     def _send_ack(self, tag: int) -> None:
         link = self._link

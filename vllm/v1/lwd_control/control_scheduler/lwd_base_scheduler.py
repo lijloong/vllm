@@ -251,4 +251,7 @@ class LwdBaseScheduler(AsyncScheduler):
         refill_pending = getattr(self, "_lwd_refill_pending", None)
         if refill_pending is not None:
             refill_pending.pop(request.request_id, None)
+        refill_deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if refill_deadlines is not None:
+            refill_deadlines.pop(request.request_id, None)
         return super()._free_request(request, delay_free_blocks)
