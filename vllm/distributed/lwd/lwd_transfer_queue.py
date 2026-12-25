@@ -86,7 +86,17 @@ class LwdBaseTransferQueue:
 
     def skip_seqno(self, seqno: int, *, count_abort: bool = True) -> None:
         with self._submission_lock:
+            next_before = self._next_seqno
             if seqno < (self._next_seqno or 0):
+                lwd_logger.info(
+                    "[LWD] FIFO skip already advanced: %s %s connection=%s "
+                    "seqno=%d next=%s",
+                    self.channel_type.value,
+                    self.op,
+                    self.connection,
+                    seqno,
+                    self._next_seqno,
+                )
                 return
             already_skipped = seqno in self._skipped
             held = self._held.pop(seqno, None)
@@ -107,6 +117,18 @@ class LwdBaseTransferQueue:
                     seqno,
                 )
             self._advance_past_skipped()
+            lwd_logger.info(
+                "[LWD] FIFO skip advanced: %s %s connection=%s seqno=%d "
+                "next=%s->%s held=%d skipped=%d",
+                self.channel_type.value,
+                self.op,
+                self.connection,
+                seqno,
+                next_before,
+                self._next_seqno,
+                len(self._held),
+                len(self._skipped),
+            )
 
     def reset_peer_baseline(self) -> None:
         """Fail stale holds and accept the restarted peer's next baseline."""
