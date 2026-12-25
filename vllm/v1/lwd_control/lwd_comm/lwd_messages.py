@@ -357,7 +357,7 @@ class LwdCloudHeartbeat(msgspec.Struct, gc=False, tag=True):  # type: ignore[cal
     """Cloud -> edge. Liveness keepalive of one cloud DP rank.
 
     The edge keeps per-connection liveness accounts: no beat within the
-    silent threshold (the edge engine's ``LWD_HELLO_SILENT_S``) is a
+    silent threshold (``LWD_PEER_PROGRESS_TIMEOUT_S``) is a
     silent verdict (the edge
     tears the data-plane
     links down and gates new requests until the next beat), and a
