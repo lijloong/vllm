@@ -155,17 +155,13 @@ class LwdHostDataPlane:
     """Bounded wait before querying the whole missing control interval."""
 
     control_query_timeout_s: LwdPositiveSeconds = 10.0
-    """Bounded wait for each seqno metadata query before a bounded retry."""
+    """Bounded wait for the single seqno metadata query before forced discard."""
 
-    recv_pairing_timeout_s: LwdPositiveSeconds = 100.0
-    """Bounded wait for one posted host receive before directed cancellation.
+    recv_pairing_timeout_s: LwdPositiveSeconds = 60.0
+    """Bounded wait for one posted host receive before directed cancellation."""
 
-    Kept below the default 120s request-progress watchdog so transport
-    recovery (skip + late ACK) runs before the request-level timeout aborts
-    unrelated requests queued behind the same receive sequence."""
-
-    request_progress_idle_timeout_s: LwdPositiveSeconds = 120.0
-    """Shared UP/DOWN request-progress and deferred-send-slot timeout."""
+    request_progress_idle_timeout_s: LwdPositiveSeconds = 60.0
+    """Shared UP/DOWN request-progress timeout for otherwise invisible loss."""
 
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
@@ -391,7 +387,7 @@ class LwdCoordination:
     address is not assigned to any local interface."""
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
-    prefix_negotiation_timeout_s: LwdPositiveSeconds = 90.0
+    prefix_negotiation_timeout_s: LwdPositiveSeconds = 60.0
     """Maximum wait from prefix reservation to the first valid Range, and from
     a refill request to the edge's refill rows."""
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
