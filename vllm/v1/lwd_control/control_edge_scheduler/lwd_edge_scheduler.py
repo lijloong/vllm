@@ -1066,7 +1066,15 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             len(items),
             sum(i.num_tokens for i in items),
         )
-        self.lwd_send_to_cloud(dp_idx, LwdRangeNotify(seqno=seqno, items=items))
+        owner_epoch = (
+            getattr(self.requests.get(items[0].request_id), "lwd_link_epoch", 0)
+            if items
+            else 0
+        )
+        self.lwd_send_to_cloud(
+            dp_idx,
+            LwdRangeNotify(seqno=seqno, items=items, owner_epoch=owner_epoch),
+        )
         for request_id in req_ids:
             request = self.requests.get(request_id)
             if request is None:
@@ -1224,7 +1232,12 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         assert self.lwd_send_to_cloud is not None, "cloud not connected"
         try:
             self.lwd_send_to_cloud(
-                connection, LwdRangeNotify(seqno=seqno, items=[item])
+                connection,
+                LwdRangeNotify(
+                    seqno=seqno,
+                    items=[item],
+                    owner_epoch=getattr(request, "lwd_link_epoch", 0),
+                ),
             )
         except Exception:
             lwd_logger.exception("[edge-refill] send failed req=%s", request_id)

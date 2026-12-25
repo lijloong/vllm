@@ -74,6 +74,8 @@ class LwdCloudScanner:
 
     def scan_once(self) -> tuple[LwdCloudDescriptor, ...]:
         targets = self._targets()
+        if not targets:
+            return ()
         with ThreadPoolExecutor(
             max_workers=min(self._discovery.connect_concurrency, len(targets)),
             thread_name_prefix="lwd-cloud-discovery",
@@ -297,6 +299,7 @@ class LwdEdgeDiscovery:
         )
 
     def _reconcile_ready_views(self, ready_views: dict[str, LwdEdgeView]) -> None:
+        logger = lwd_logger
         items = [
             (cloud_name, view)
             for cloud_name, view in ready_views.items()
@@ -312,7 +315,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = self._driver.check_session(view)
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue
@@ -333,7 +336,7 @@ class LwdEdgeDiscovery:
                 try:
                     verdict = future.result()
                 except Exception:  # noqa: BLE001
-                    lwd_logger.exception(
+                    logger.exception(
                         "[LWD] cloud session check failed cloud=%s", cloud_name
                     )
                     continue

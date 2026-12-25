@@ -906,7 +906,7 @@ class UctLink:
             with contextlib.suppress(ValueError):
                 link._pending_comps.remove(holder)
             try:
-                on_done()
+                on_done(holder.comp.status)
             except Exception:  # noqa: BLE001
                 lwd_logger.exception("[uct] zcopy completion callback error")
 

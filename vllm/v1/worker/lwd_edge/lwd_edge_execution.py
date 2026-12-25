@@ -203,6 +203,27 @@ class LwdEdgeExecutionMixin:
         pending = self._lwd_up_send_inflight.setdefault(request.connection, deque())
         pending.append((request.seqno, future))
 
+    def _lwd_skip_failed_down_recv(self, connection: ConnectionId, seqno: int) -> None:
+        """Abandon one failed DOWN receive seqno and release its slot lease.
+
+        The edge is the receiver for DOWN frames.  Skipping the seqno also
+        sends the UCT/UCP late ACK that lets the cloud reuse its sender slot;
+        without it a dropped DOWN frame permanently wedges the cloud sender
+        on that slot even though the affected request was aborted.
+        """
+        if not self._lwd_host_comm:
+            return
+        try:
+            self.worker.comm_service.skip_seqno(
+                LwdChannelType.DOWN, seqno, connection, op="recv"
+            )
+        except Exception:
+            lwd_logger.exception(
+                "[LWD] failed to release DOWN recv seqno=%s connection=%s",
+                seqno,
+                connection,
+            )
+
     def _lwd_raise_transfer_failure(
         self,
         connection: ConnectionId,
@@ -483,6 +504,7 @@ class LwdEdgeExecutionMixin:
         except Exception as exc:
             # Containment: the DOWN receive cannot be posted; the batch's
             # requests abort instead of the engine dying.
+            self._lwd_skip_failed_down_recv(connection, seqno)
             self._lwd_raise_transfer_failure(
                 connection, [seqno], exc, req_ids=list(batch_meta.req_ids)
             )
@@ -497,6 +519,7 @@ class LwdEdgeExecutionMixin:
             # Containment: the frame never arrived intact (link break or
             # transport error); the batch's requests abort instead of the
             # engine dying.
+            self._lwd_skip_failed_down_recv(connection, seqno)
             self._lwd_raise_transfer_failure(
                 connection, [seqno], exc, req_ids=list(batch_meta.req_ids)
             )
