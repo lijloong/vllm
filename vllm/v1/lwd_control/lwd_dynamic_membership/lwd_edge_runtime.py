@@ -262,6 +262,12 @@ class LwdEdgeRuntimeAdapter:
         self._engine._lwd_clouds.pop(real_id, None)
         self._engine._lwd_probe_manager.unregister_connection(real_id)
         self._engine._lwd_heartbeat.forget(real_id)
+        # A later connection with the same name is a fresh session: do not
+        # carry the old incarnation's epoch, Range metadata answering state or
+        # DOWN recovery stream into it.
+        self._engine._lwd_connection_epochs.pop(real_id, None)
+        self._engine._lwd_range_metadata.pop(real_id, None)
+        self._engine._lwd_down_recovery.forget(real_id)
         self._engine._lwd_draining_connections.discard(runtime_key)
         self.configure_prefix()
 
