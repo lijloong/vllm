@@ -16,6 +16,7 @@ from vllm.lwd_logger import lwd_logger
 
 LWD_MAX_CONTROL_GAP = 256
 _LWD_MAX_DISCARD_FAILURES = 5
+_LWD_MAX_QUERY_FAILURES = 3
 _LWD_DISCARD_RETRY_BASE_S = 0.5
 _LWD_DISCARD_RETRY_MAX_S = 4.0
 
@@ -23,6 +24,7 @@ _LWD_DISCARD_RETRY_MAX_S = 4.0
 class _LwdRecoveryPhase(Enum):
     GAP_WAIT = auto()
     QUERYING = auto()
+    QUERY_RETRY = auto()
     DISCARD_RETRY = auto()
 
 
@@ -35,6 +37,7 @@ class _LwdControlStream:
     query_end: int | None = None
     deadline: float | None = None
     phase: _LwdRecoveryPhase = _LwdRecoveryPhase.GAP_WAIT
+    query_failures: int = 0
     discard_failures: int = 0
 
 
@@ -61,7 +64,7 @@ class LwdSeqnoRecovery:
         reset: Callable[[LwdConnectionId, str], None],
         *,
         gap_timeout_s: float = 5.0,
-        query_timeout_s: float = 2.0,
+        query_timeout_s: float = 10.0,
         max_pending: int = 256,
     ) -> None:
         self._channel = channel
@@ -129,7 +132,8 @@ class LwdSeqnoRecovery:
             return bool(
                 stream is not None
                 and stream.epoch == epoch
-                and stream.phase is _LwdRecoveryPhase.QUERYING
+                and stream.phase
+                in (_LwdRecoveryPhase.QUERYING, _LwdRecoveryPhase.QUERY_RETRY)
                 and stream.query_start == start
                 and stream.query_end == end
                 and stream.next_seqno == start
@@ -179,6 +183,7 @@ class LwdSeqnoRecovery:
             stream.query_end = None
             stream.deadline = None
             stream.phase = _LwdRecoveryPhase.GAP_WAIT
+            stream.query_failures = 0
             stream.discard_failures = 0
 
     def forget(self, connection: LwdConnectionId) -> None:
@@ -197,6 +202,7 @@ class LwdSeqnoRecovery:
         stream.query_end = None
         stream.deadline = None
         stream.phase = _LwdRecoveryPhase.GAP_WAIT
+        stream.query_failures = 0
         stream.discard_failures = 0
         if stream.pending:
             stream.query_start = stream.next_seqno
@@ -209,6 +215,42 @@ class LwdSeqnoRecovery:
             self._reset(connection, reason)
         except Exception:
             lwd_logger.exception("[LWD] %s control reset failed", self._channel)
+
+    def _query_failed(
+        self,
+        connection: LwdConnectionId,
+        epoch: int,
+        start: int,
+        end: int,
+        reason: str,
+    ) -> None:
+        should_discard = False
+        with self._cond:
+            stream = self._streams.get(connection)
+            if (
+                stream is None
+                or stream.epoch != epoch
+                or stream.query_start != start
+                or stream.query_end != end
+                or stream.phase
+                not in (_LwdRecoveryPhase.QUERYING, _LwdRecoveryPhase.QUERY_RETRY)
+            ):
+                return
+            stream.query_failures += 1
+            if stream.query_failures >= _LWD_MAX_QUERY_FAILURES:
+                should_discard = True
+                stream.phase = _LwdRecoveryPhase.DISCARD_RETRY
+                stream.deadline = None
+            else:
+                retry_s = min(
+                    _LWD_DISCARD_RETRY_BASE_S * 2 ** (stream.query_failures - 1),
+                    _LWD_DISCARD_RETRY_MAX_S,
+                )
+                stream.phase = _LwdRecoveryPhase.QUERY_RETRY
+                stream.deadline = time.monotonic() + retry_s
+                self._cond.notify_all()
+        if should_discard:
+            self._force_discard(connection, epoch, start, end, reason)
 
     def _force_discard(
         self,
@@ -284,7 +326,6 @@ class LwdSeqnoRecovery:
                     start, end = stream.query_start, stream.query_end
                     if stream.phase is _LwdRecoveryPhase.QUERYING:
                         stream.deadline = None
-                        stream.phase = _LwdRecoveryPhase.DISCARD_RETRY
                         actions.append(
                             (
                                 connection,
@@ -294,6 +335,11 @@ class LwdSeqnoRecovery:
                                 "metadata query timeout",
                             )
                         )
+                        continue
+                    if stream.phase is _LwdRecoveryPhase.QUERY_RETRY:
+                        stream.phase = _LwdRecoveryPhase.QUERYING
+                        stream.deadline = now + self._query_timeout_s
+                        actions.append((connection, stream.epoch, start, end, None))
                         continue
                     if stream.phase is _LwdRecoveryPhase.DISCARD_RETRY:
                         stream.deadline = None
@@ -313,6 +359,9 @@ class LwdSeqnoRecovery:
                 if not actions:
                     self._cond.wait(timeout=max(0.01, nearest - now))
             for connection, epoch, start, end, failure in actions:
+                if failure == "metadata query timeout":
+                    self._query_failed(connection, epoch, start, end, failure)
+                    continue
                 if failure is not None:
                     lwd_logger.error(
                         "[LWD] %s forcing local discard conn=%s epoch=%d "
@@ -330,7 +379,7 @@ class LwdSeqnoRecovery:
                     self._send_query(connection, epoch, start, end)
                 except Exception as exc:
                     lwd_logger.exception("[LWD] %s seqno query failed", self._channel)
-                    self._force_discard(
+                    self._query_failed(
                         connection,
                         epoch,
                         start,
