@@ -43,6 +43,13 @@ def _topology(
     clouds: list[dict[str, Any]],
     links: list[tuple[int, int]],
 ) -> LwdTopology:
+    if scene == "edge_share":
+        for edge in edges:
+            if edge["id"] == 0:
+                edge["api"] = {
+                    "rpc_port": f"{edge['dp'][0]['addr']}:8100",
+                }
+                break
     world_size = len(
         {rank for dps in (*edges, *clouds) for dp in dps["dp"] for rank in dp["ranks"]}
     )

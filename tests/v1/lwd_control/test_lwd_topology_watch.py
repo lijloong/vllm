@@ -123,7 +123,11 @@ def _payload(instances: int) -> dict[str, Any]:
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
-            {"id": i, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}
+            {
+                "id": i,
+                **({"api": {"rpc_port": "135.150.2.2:8100"}} if i == 0 else {}),
+                "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+            }
             for i in range(instances)
         ],
         "clouds": [

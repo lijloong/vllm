@@ -66,7 +66,13 @@ def minimal_edge_share_payload() -> dict:
             "enable_early_recv": False,
             "scramble": {"enable": False, "custom_factor": None},
         },
-        "edges": [{"id": 0, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}],
+        "edges": [
+            {
+                "id": 0,
+                "api": {"rpc_port": "135.150.2.2:8100"},
+                "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+            }
+        ],
         "clouds": [
             {
                 "id": 0,
@@ -108,6 +114,7 @@ def test_single_edge_lwd_cluster_is_the_degenerate_full_mesh_form() -> None:
     the whole deployment was rejected at config parse time."""
     raw = minimal_edge_share_payload()
     raw["deployment"]["scene"] = "lwd_cluster"
+    raw["edges"][0].pop("api")
     # lwd_cluster keeps the coordination block optional per instance.
     for instance in ("edges", "clouds"):
         for entry in raw[instance]:

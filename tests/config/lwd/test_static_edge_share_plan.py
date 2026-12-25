@@ -28,7 +28,12 @@ def _payload(pairs: list[tuple[int, int]]) -> dict[str, Any]:
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
-            {"id": edge, "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}]} for edge, _ in pairs
+            {
+                "id": edge,
+                **({"api": {"rpc_port": "10.0.0.1:8100"}} if edge == 0 else {}),
+                "dp": [{"dp_idx": 0, "addr": "10.0.0.1"}],
+            }
+            for edge, _ in pairs
         ],
         "clouds": [
             {
