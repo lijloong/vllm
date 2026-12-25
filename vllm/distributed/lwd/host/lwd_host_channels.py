@@ -134,7 +134,10 @@ class LwdHostLinkPlan:
     down_block_mb: int
     qos: LwdQosDataPlane
     sidecar: bool
-    backend: str = "uct"
+    recv_pairing_timeout_s: float = 100.0
+    slot_send_timeout_s: float = 120.0
+    seqno_gap_timeout_s: float = 5.0
+    backend: Literal["uct", "ucp"] = "uct"
 
 
 def lwd_data_plane_comm() -> str:
@@ -372,6 +375,7 @@ def _register_peer_restart(
         handler(connection, channel, op, drop_early_recv)
 
     io.on_peer_restart(on_restart)
+    io.on_broken(lambda _error: on_restart())
 
 
 def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
@@ -467,6 +471,16 @@ def lwd_init_host_channels() -> None:
     lwd_config = get_current_vllm_config().lwd_config
     if lwd_config is None:
         raise RuntimeError("[LWD] the host data plane requires lwd_config")
+    # Install the test-only receive-drop switch in the worker process too:
+    # its UCT/UCP ``_deliver`` runs here, not in the engine process.  The
+    # import is local so source-only tests that strip module imports still
+    # exercise the rest of this bootstrap without the fault-injection package.
+    try:
+        from vllm.v1.lwd_fault_injection import lwd_configure_recv_drop
+    except ImportError:
+        pass
+    else:
+        lwd_configure_recv_drop(lwd_config)
     role = lwd_config.role
     instance_id = lwd_config.instance_id
     # The LwdConfig view, not the per-instance topology view: in edge_share
@@ -523,6 +537,7 @@ def lwd_init_host_channels() -> None:
     )
 
     qos = _qos_data_plane()
+    host_plane = _host_plane()
     plan = LwdHostLinkPlan(
         role=role,
         device=get_current_vllm_config().device_config.device_type,
@@ -530,7 +545,10 @@ def lwd_init_host_channels() -> None:
         down_block_mb=down_block_mb,
         qos=qos,
         sidecar=_sidecar,
-        backend=getattr(_host_plane(), "backend", "uct"),
+        recv_pairing_timeout_s=host_plane.recv_pairing_timeout_s,
+        slot_send_timeout_s=host_plane.request_progress_idle_timeout_s,
+        seqno_gap_timeout_s=host_plane.seqno_gap_timeout_s,
+        backend=getattr(host_plane, "backend", "uct"),
     )
     listener_conns = endpoint_conns
     if dynamic and role == "cloud" and not listener_conns and tp_rank == 0:
@@ -675,6 +693,10 @@ def _build_connection_ios(
                     # device-derived-source mismatch warning.
                     dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
+                    recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
+                    slot_send_timeout_s=plan.slot_send_timeout_s,
+                    seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
+                    connection=conn.connection_id,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
@@ -969,6 +991,11 @@ def lwd_get_host_io(
 
 
 def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
+    # Queue-held snapshots belong to the data-plane service, not the IO registry.
+    # Drain them before stopping the senders that own the remaining snapshots.
+    from ..lwd_data_plane import lwd_get_data_plane
+
+    lwd_get_data_plane().shutdown(timeout=timeout)
     global _UCX_CHANNELS_INITIALIZED
     for key, io in list(_UCX_IOS.items()):
         try:
