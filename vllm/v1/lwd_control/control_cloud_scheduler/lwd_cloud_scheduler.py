@@ -14,6 +14,7 @@ the arrived-row high watermark is retained for readmission.
 from __future__ import annotations
 
 import itertools
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -81,6 +82,10 @@ class _LwdRefillPending(NamedTuple):
     prefix_nonce: int
 
 
+# Fallback when the engine has not wired ``lwd_refill_timeout_s``.
+_LWD_REFILL_TIMEOUT_S = 90.0
+
+
 class LwdCloudScheduler(LwdBaseScheduler):
     """Mix all decode requests with prefill windows whose rows have arrived."""
 
@@ -94,6 +99,7 @@ class LwdCloudScheduler(LwdBaseScheduler):
         )
         self._lwd_refill_gate: set[str] = set()
         self._lwd_refill_pending: dict[str, _LwdRefillPending] = {}
+        self._lwd_refill_deadlines: dict[str, float] = {}
         self._lwd_diag = LwdControlDiag()
         self._lwd_prefill_lookahead_tokens = (
             self.vllm_config.num_prefill_lookahead_tokens
@@ -269,6 +275,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self._lwd_refill_pending[request.request_id] = _LwdRefillPending(
             hit_tokens, prefix_nonce
         )
+        deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if deadlines is not None:
+            timeout = getattr(self, "lwd_refill_timeout_s", _LWD_REFILL_TIMEOUT_S)
+            if not isinstance(timeout, (int, float)) or timeout <= 0:
+                timeout = _LWD_REFILL_TIMEOUT_S
+            deadlines[request.request_id] = time.monotonic() + timeout
         sender(request.request_id, start_row, floor, prefix_nonce)
 
     def lwd_refill_done(self, request_id: str, prefix_nonce: int = 0) -> None:
@@ -289,6 +301,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
             return
         self._lwd_refill_pending.pop(request_id)
         self._lwd_refill_gate.discard(request_id)
+        deadlines = getattr(self, "_lwd_refill_deadlines", None)
+        if deadlines is not None:
+            deadlines.pop(request_id, None)
         self.lwd_prefix_hits[request_id] = pending.hit_tokens
         if request is not None:
             request.lwd_resume_cap_tokens = (  # type: ignore[attr-defined]
@@ -586,6 +601,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
                 self.lwd_recv_rows.pop(request_id, None)
                 self._lwd_refill_gate.discard(request_id)
                 self._lwd_refill_pending.pop(request_id, None)
+                deadlines = getattr(self, "_lwd_refill_deadlines", None)
+                if deadlines is not None:
+                    deadlines.pop(request_id, None)
                 self._lwd_dropped.discard(request_id)
 
     def _lwd_c2e_prefix_nonces(

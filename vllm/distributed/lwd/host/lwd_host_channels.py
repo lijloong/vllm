@@ -470,16 +470,6 @@ def lwd_init_host_channels() -> None:
     lwd_config = get_current_vllm_config().lwd_config
     if lwd_config is None:
         raise RuntimeError("[LWD] the host data plane requires lwd_config")
-    # Install the test-only receive-drop switch in the worker process too:
-    # its UCT/UCP ``_deliver`` runs here, not in the engine process.  The
-    # import is local so source-only tests that strip module imports still
-    # exercise the rest of this bootstrap without the fault-injection package.
-    try:
-        from vllm.v1.lwd_fault_injection import lwd_configure_recv_drop
-    except ImportError:
-        pass
-    else:
-        lwd_configure_recv_drop(lwd_config)
     role = lwd_config.role
     instance_id = lwd_config.instance_id
     # The LwdConfig view, not the per-instance topology view: in edge_share
@@ -693,7 +683,6 @@ def _build_connection_ios(
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
                     seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
-                    connection=conn.connection_id,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.

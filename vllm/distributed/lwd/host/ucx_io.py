@@ -51,8 +51,6 @@ from typing import Any, Literal
 
 import torch
 
-from vllm.config.lwd.topology import LwdConnectionId
-from vllm.logger import logger
 from vllm.lwd_logger import lwd_logger
 from vllm.v1.lwd_comm.data_comm.ucx_channel import (
     LwdHostDoneEvent,
@@ -126,8 +124,6 @@ class LwdBaseUcxChannelIoConfig:
     """Bounded posted-receive wait, independent of peer liveness."""
     seqno_gap_timeout_s: float = 5.0
     """Grace for reordering before a later early frame shortens that wait."""
-    connection: LwdConnectionId | None = None
-    """Connection owning this IO; scopes receive-drop rules (test-only)."""
 
 
 class LwdBaseUcxChannelIo:
@@ -200,12 +196,6 @@ class LwdBaseUcxChannelIo:
             port=config.port,
             listener=config.listener,
         )
-        # Receive-drop rule scope for the embedded UCT/UCP ``_deliver`` hook.
-        # The daemon port runs in another process and is intentionally not
-        # configured (sidecar deployments do not support recv_drop).
-        with contextlib.suppress(Exception):
-            self._ch.lwd_recv_drop_channel = channel.name
-            self._ch.lwd_recv_drop_connection = config.connection
         self._submit_wait_ready_s = config.submit_wait_ready_s
         # Peer-restart recovery (embedded): the port IS the channel in
         # embedded mode, so the session-fingerprint restart event reaches
