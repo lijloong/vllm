@@ -122,10 +122,8 @@ class LwdBaseUcxChannelIoConfig:
     (the shared code constant ``LWD_SUBMIT_WAIT_READY_S`` flows in from the
     channel wiring; identical on both peers by construction); beyond it the
     submit proceeds and fails fast like any broken-link op."""
-    recv_pairing_timeout_s: float = 100.0
+    recv_pairing_timeout_s: float = 60.0
     """Bounded posted-receive wait, independent of peer liveness."""
-    slot_send_timeout_s: float = 120.0
-    """Final bound for a deferred send slot, after receiver recovery."""
     seqno_gap_timeout_s: float = 5.0
     """Grace for reordering before a later early frame shortens that wait."""
     connection: LwdConnectionId | None = None
@@ -185,7 +183,6 @@ class LwdBaseUcxChannelIo:
             # wildcard; they serve purely as D2H staging (cycled via
             # acquire_staging/release_staging).
             pool_staging=(config.op == "send"),
-            slot_send_timeout_s=config.slot_send_timeout_s,
             traffic_class=config.traffic_class,
             sl=config.sl,
             bind_host=config.bind_host,

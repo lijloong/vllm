@@ -134,8 +134,7 @@ class LwdHostLinkPlan:
     down_block_mb: int
     qos: LwdQosDataPlane
     sidecar: bool
-    recv_pairing_timeout_s: float = 100.0
-    slot_send_timeout_s: float = 120.0
+    recv_pairing_timeout_s: float = 60.0
     seqno_gap_timeout_s: float = 5.0
     backend: Literal["uct", "ucp"] = "uct"
 
@@ -546,7 +545,6 @@ def lwd_init_host_channels() -> None:
         qos=qos,
         sidecar=_sidecar,
         recv_pairing_timeout_s=host_plane.recv_pairing_timeout_s,
-        slot_send_timeout_s=host_plane.request_progress_idle_timeout_s,
         seqno_gap_timeout_s=host_plane.seqno_gap_timeout_s,
         backend=getattr(host_plane, "backend", "uct"),
     )
@@ -694,7 +692,6 @@ def _build_connection_ios(
                     dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
                     recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
-                    slot_send_timeout_s=plan.slot_send_timeout_s,
                     seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
                     connection=conn.connection_id,
                 ),

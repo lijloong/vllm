@@ -1517,13 +1517,6 @@ class LwdUcxChannel:
             # Never park the only IO thread on one missing ACK: it must keep
             # receiving ACKs and dispatching unrelated sends. The operation and
             # its staging lease stay alive in the queue until the slot opens.
-            now = time.monotonic()
-            if op.slot_defer_started_s is None:
-                op.slot_defer_started_s = now
-                op.slot_blocking_tag = self._slot_last[slot]
-            elif now - op.slot_defer_started_s >= self._slot_send_timeout_s:
-                self._finish_slot_timeout(op, slot)
-                return
             wait_key = (slot, tag)
             if wait_key not in self._slot_wait_logged:
                 self._slot_wait_logged.add(wait_key)
