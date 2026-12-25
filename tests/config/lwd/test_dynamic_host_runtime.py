@@ -257,7 +257,11 @@ def _static_plan_lwd_config() -> LwdConfig:
             },
             "feature_ctrl": {"enable_early_recv": False},
             "edges": [
-                {"id": 0, "dp": [{"dp_idx": 0, "addr": "10.10.0.31"}]},
+                {
+                    "id": 0,
+                    "api": {"rpc_port": "10.10.0.31:8100"},
+                    "dp": [{"dp_idx": 0, "addr": "10.10.0.31"}],
+                },
                 {"id": 1, "dp": [{"dp_idx": 0, "addr": "10.10.0.32"}]},
             ],
             "clouds": [

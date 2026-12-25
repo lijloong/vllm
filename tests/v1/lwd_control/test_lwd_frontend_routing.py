@@ -94,6 +94,8 @@ def _topology(
         }
         for edge_id in range(edges)
     ]
+    if api is None and shared_edge:
+        api = {0: {"rpc_port": "127.0.0.1:9700"}}
     if api:
         for edge_id, block in api.items():
             edge_entries[edge_id]["api"] = block

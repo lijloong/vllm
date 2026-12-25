@@ -1142,14 +1142,19 @@ class LwdTopology:
 
         A shared edge engine exists only in static ``edge_share``, so ``rpc_port``
         and ``attach`` are rejected outright in every other scene on both
-        data planes. Within ``edge_share`` the block is edge-only, has exactly
-        one field, one owner per endpoint, and every ``attach`` must resolve
-        to a declared ``rpc_port``.
+        data planes. In static ``edge_share`` edge 0 must declare the primary
+        ``api.rpc_port``. The block is edge-only, has exactly one field, one
+        owner per endpoint, and every ``attach`` must resolve to a declared
+        ``rpc_port``.
         """
         if any(cloud.api is not None for cloud in self.clouds):
             raise ValueError("[LWD] api applies to edge instances only")
         declaring = [edge for edge in self.edges if edge.api is not None]
-        if not declaring:
+        shared_engine = (
+            self.deployment.scene == "edge_share"
+            and not self.deployment.dynamic_membership
+        )
+        if not declaring and not shared_engine:
             return
         if self.deployment.scene != "edge_share":
             raise ValueError(
@@ -1197,6 +1202,12 @@ class LwdTopology:
                         f"[LWD] edge {edge.id} attaches to {api.attach}, "
                         "which no edge declares as api.rpc_port"
                     )
+        if shared_engine:
+            primary = next((edge for edge in self.edges if edge.id == 0), None)
+            if primary is None or primary.api is None or primary.api.rpc_port is None:
+                raise ValueError(
+                    "[LWD] edge_share requires edge 0 to declare api.rpc_port"
+                )
 
     def _validate_scene(self) -> None:
         """Validate logical instance shape, independently of physical host count."""

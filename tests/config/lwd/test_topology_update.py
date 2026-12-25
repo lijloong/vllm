@@ -38,7 +38,11 @@ def _payload(instances: int) -> dict[str, Any]:
             "scramble": {"enable": False, "custom_factor": None},
         },
         "edges": [
-            {"id": i, "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}]}
+            {
+                "id": i,
+                **({"api": {"rpc_port": "135.150.2.2:8100"}} if i == 0 else {}),
+                "dp": [{"dp_idx": 0, "addr": "135.150.2.2"}],
+            }
             for i in range(instances)
         ],
         "clouds": [
@@ -99,6 +103,7 @@ def test_adding_two_pairs_at_once_is_accepted() -> None:
 def test_scene_change_is_rejected() -> None:
     new = _payload(1)
     new["deployment"]["scene"] = "lwd_cluster"
+    new["edges"][0].pop("api")
     assert "scene changed" in _rejected(_payload(1), new)
 
 
