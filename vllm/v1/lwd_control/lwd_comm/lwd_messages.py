@@ -12,9 +12,10 @@ alongside the fixed fields, then decode values for known extra fields.
 
 import dataclasses
 import json
-from typing import Any, TypeAlias, TypeVar, cast
+from typing import Any, Literal, TypeAlias, TypeVar, cast
 
 import msgspec
+import regex as re
 
 from vllm.lwd_logger import lwd_logger
 
@@ -23,6 +24,17 @@ _LwdExtraMap: TypeAlias = dict[str, msgspec.Raw]
 
 LWD_NOT_FINISHED = -1
 """`LwdC2eNotify.finish_reasons` value of a request still running."""
+
+LWD_MIXED_STRUCTURED_OUTPUT_PROTOCOL = "mixed-grammar-handle-v1"
+_LWD_MIXED_HANDLE_PATTERN = re.compile(r"\A(mgram|lgram)_([0-9a-f]{64})\Z")
+LwdMixedBackend: TypeAlias = Literal["xgrammar", "guidance"]
+
+
+def lwd_mixed_backend_from_handle(handle: str) -> LwdMixedBackend:
+    match = _LWD_MIXED_HANDLE_PATTERN.fullmatch(handle)
+    if match is None:
+        raise ValueError("invalid mixed grammar handle")
+    return "xgrammar" if match.group(1) == "mgram" else "guidance"
 
 
 class LwdRangeItem(msgspec.Struct, gc=False):  # type: ignore[call-arg]
@@ -110,8 +122,9 @@ class LwdRequestNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call
     structured_outputs: str = ""
     """`lwd_encode_structured_outputs` wire JSON of the validated
     `StructuredOutputsParams`; empty for a plain request. The cloud rebuilds
-    the params, compiles the grammar and applies the sampling bitmask; the
-    edge compiles its own copy only for the picker's grammar-ready filter."""
+    the params, compiles the grammar and applies the sampling bitmask. In mixed
+    mode this is a raw grammar handle, and the edge waits for the cloud's
+    grammar-ready status before scheduling the request."""
     reasoning_ended: bool | None = None
     """Initial reasoning-ended state computed by the edge frontend; the cloud
     seeds its grammar gate from this instead of defaulting to thinking=True."""
@@ -120,39 +133,35 @@ class LwdRequestNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call
     extra: _LwdExtraMap | None = None
 
 
-def lwd_encode_structured_outputs(params: Any) -> str:
-    """JSON wire form of a validated `StructuredOutputsParams`.
-
-    The private fields (`_backend*`, `init=False`) never ride the field
-    dict: `params_cls(**fields)` rejects them as constructor keywords, so the
-    edge-chosen backend travels next to the fields in the envelope and is
-    re-attached after decode. This is the single implementation shared by the
-    edge packer and the cloud rebuild.
-    """
+def lwd_encode_structured_outputs(params: Any, *, mixed: bool = False) -> str:
+    """Encode native params as an envelope or a mixed grammar as a raw handle."""
+    if mixed:
+        handle = (
+            params
+            if isinstance(params, str)
+            else getattr(params, "serialized_grammar_handle", None)
+        )
+        if not isinstance(handle, str):
+            raise ValueError("missing mixed grammar handle")
+        lwd_mixed_backend_from_handle(handle)
+        return handle
     data = dataclasses.asdict(params)
     backend = data.pop("_backend", None)
     data.pop("_backend_was_auto", None)
     return json.dumps({"fields": data, "backend": backend})
 
 
-def lwd_decode_structured_outputs(payload: str, params_cls: type[T]) -> T | None:
-    """Rebuild the constraint params from the wire JSON; None if plain.
-
-    Args:
-        payload: The `LwdRequestNotify.structured_outputs` string.
-        params_cls: The dataclass to rebuild (its public, `init=True` fields
-            must match the envelope's `fields` dict).
-
-    Returns:
-        The rebuilt params with `_backend` re-attached, or None when the
-        payload is the plain-request empty string.
-
-    Raises:
-        ValueError: The payload is not a well-formed envelope.
-
-    """
+def lwd_decode_structured_outputs(
+    payload: str, params_cls: type[T], *, mixed: bool = False
+) -> T | None:
+    """Rebuild native params or a raw mixed handle; None if plain."""
     if not payload:
         return None
+    if mixed:
+        backend = lwd_mixed_backend_from_handle(payload)
+        params = cast(Any, params_cls)(serialized_grammar_handle=payload)
+        cast(Any, params)._backend = backend
+        return params
     try:
         envelope = json.loads(payload)
         fields = envelope["fields"]
@@ -255,6 +264,34 @@ class LwdCloudParamsNotify(  # type: ignore[call-arg]
     """Rows before a hit that the cloud re-feeds for bounded replay (MTP
     draft states). The edge predicts its embed start from it when it enqueues
     before READY, so both sides land on the same first row."""
+    structured_output_protocol: str = ""
+    structured_output_locked_backend: str = ""
+    structured_output_lock_update: bool = False
+    mixed_profile_id: str = ""
+    grammar_profile_sha256: str = ""
+
+
+class LwdGrammarChunkNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+    """Edge -> cloud. One ordered chunk of a content-addressed artifact."""
+
+    handle: str
+    index: int
+    total_bytes: int
+    data: bytes
+    extra: _LwdExtraMap | None = None
+    request_id: str = ""
+    prefix_nonce: int = 0
+
+
+class LwdGrammarStatusNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+    """Cloud -> edge. Grammar readiness or a request-scoped failure."""
+
+    request_id: str
+    prefix_nonce: int = 0
+    error_code: str = ""
+    locked_backend: str = ""
+    error: str = ""
+    extra: _LwdExtraMap | None = None
 
 
 class LwdPrefixReadyNotify(  # type: ignore[call-arg]
@@ -296,6 +333,11 @@ class LwdC2eNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg
     finish_reasons: list[int] = []
     """Per request, aligned with `req_ids`: `LWD_NOT_FINISHED` or a
     `FinishReason` value."""
+    error_codes: list[str] = []
+    """Per request, aligned with `req_ids`: the cloud `RequestError` code for
+    requests that finished with an error; empty when none."""
+    error_messages: list[str] = []
+    """Per request, aligned with `error_codes`: the matching error detail."""
     down_seqno: int = -1
     """Channel sequence number of this step's DOWN hidden-state transfer; the
     edge pairs its receive with it."""
@@ -377,6 +419,7 @@ LwdEdgeToCloudMessage: TypeAlias = (
     | LwdSeqnoDiscardRequest
     | LwdSeqnoDiscardResponse
     | LwdPong
+    | LwdGrammarChunkNotify
 )
 LwdCloudToEdgeMessage: TypeAlias = (
     LwdCloudParamsNotify
@@ -387,6 +430,7 @@ LwdCloudToEdgeMessage: TypeAlias = (
     | LwdSeqnoDiscardResponse
     | LwdSeqnoDiscardRequest
     | LwdPing
+    | LwdGrammarStatusNotify
 )
 LwdMessage: TypeAlias = LwdEdgeToCloudMessage | LwdCloudToEdgeMessage
 

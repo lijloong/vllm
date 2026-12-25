@@ -3,10 +3,13 @@
 """Request-time validation of structured output requests."""
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from transformers import MistralCommonBackend, TokenizersBackend
+from transformers import AutoTokenizer, MistralCommonBackend, TokenizersBackend
 
+import vllm.v1.structured_output as structured_output
 from vllm.config import StructuredOutputsConfig
 from vllm.exceptions import VLLMClientError, VLLMValidationError
 from vllm.sampling_params import (
@@ -16,7 +19,8 @@ from vllm.sampling_params import (
     StructuredOutputsParams,
 )
 from vllm.tokenizers import mistral as mistral_tokenizers
-from vllm.v1.structured_output import backend_guidance
+from vllm.v1.structured_output import StructuredOutputManager, backend_guidance
+from vllm.v1.structured_output.backend_types import StructuredOutputOptions
 
 pytestmark = pytest.mark.cpu_test
 
@@ -59,6 +63,67 @@ def test_plain_request_allowed_for_diffusion_models():
         StructuredOutputsConfig(),
         tokenizer=None,
     )
+
+
+def _mixed_tokenizer():
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    tokenizer.mixed = SimpleNamespace(
+        control_ids={
+            "tokenizer_eos": [tokenizer.eos_token_id],
+            "generation_eos": [tokenizer.eos_token_id],
+        }
+    )
+    return tokenizer
+
+
+def test_auto_mixed_handle_records_artifact_backend(monkeypatch):
+    monkeypatch.setattr(
+        "mixed_tokenizer.grammar_runtime.validate_mixed_handle",
+        lambda tokenizer, handle: "xgrammar",
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(
+            serialized_grammar_handle="mgram_" + "0" * 64
+        )
+    )
+    params._validate_structured_outputs(
+        _StubModelConfig(is_diffusion=False),
+        StructuredOutputsConfig(backend="auto"),
+        tokenizer=_mixed_tokenizer(),
+    )
+    assert params.structured_outputs is not None
+    assert params.structured_outputs._backend == "xgrammar"
+    assert params.structured_outputs._backend_was_auto is True
+
+
+def test_mixed_handle_rejects_explicit_backend_mismatch(monkeypatch):
+    monkeypatch.setattr(
+        "mixed_tokenizer.grammar_runtime.validate_mixed_handle",
+        lambda tokenizer, handle: "guidance",
+    )
+    params = SamplingParams(
+        structured_outputs=StructuredOutputsParams(
+            serialized_grammar_handle="lgram_" + "0" * 64
+        )
+    )
+    with pytest.raises(VLLMValidationError, match="configured backend disagree"):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(backend="xgrammar"),
+            tokenizer=_mixed_tokenizer(),
+        )
+
+
+def test_mixed_tokenizer_rejects_unprepared_source_grammar():
+    params = SamplingParams(structured_outputs=StructuredOutputsParams(json={}))
+    with pytest.raises(
+        VLLMValidationError, match="require a serialized grammar handle"
+    ):
+        params._validate_structured_outputs(
+            _StubModelConfig(is_diffusion=False),
+            StructuredOutputsConfig(),
+            tokenizer=_mixed_tokenizer(),
+        )
 
 
 @pytest.mark.parametrize(
@@ -380,3 +445,46 @@ class TestValidateStructuredOutputs:
                 )
             params = self._validate_guidance(self._make_tokenizer(tokenizer_id))
             assert params.structured_outputs._backend == "guidance"
+
+    class TestPR49625Regression:
+        def test_manager_rejects_mixed_structured_output_backends(self, monkeypatch):
+            xgrammar_backend = Mock()
+            xgrammar_backend.compile_grammar.return_value = object()
+            xgrammar_factory = Mock(return_value=xgrammar_backend)
+            guidance_factory = Mock()
+            monkeypatch.setattr(structured_output, "XgrammarBackend", xgrammar_factory)
+            monkeypatch.setattr(structured_output, "GuidanceBackend", guidance_factory)
+
+            manager = object.__new__(StructuredOutputManager)
+            manager.backend = None
+            manager.backend_name = None
+            manager.vllm_config = SimpleNamespace(
+                model_config=SimpleNamespace(get_vocab_size=lambda: 128)
+            )
+            manager.tokenizer = object()
+            manager._use_async_grammar_compilation = False
+
+            def make_request(backend):
+                return SimpleNamespace(
+                    request_id=f"req-{backend}",
+                    sampling_params=SimpleNamespace(
+                        structured_outputs=SimpleNamespace(
+                            _backend=backend,
+                            serialized_grammar_handle=None,
+                        ),
+                        all_stop_token_ids=None,
+                    ),
+                    structured_output_request=SimpleNamespace(
+                        structured_output_key=(StructuredOutputOptions.JSON, "{}"),
+                        grammar=None,
+                    ),
+                )
+
+            manager.grammar_init(make_request("xgrammar"))
+
+            with pytest.raises(VLLMValidationError, match="already using 'xgrammar'"):
+                manager.grammar_init(make_request("guidance"))
+
+            xgrammar_factory.assert_called_once()
+            xgrammar_backend.compile_grammar.assert_called_once()
+            guidance_factory.assert_not_called()

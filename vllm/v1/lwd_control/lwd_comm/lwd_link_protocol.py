@@ -79,6 +79,7 @@ class LwdLinkHello(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg
     cloud_boot_id: str = ""
     descriptor_revision: str = ""
     capability_digest: str = ""
+    mixed_structured_output: bool = False
 
 
 class LwdLinkAccept(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg]
@@ -99,6 +100,7 @@ class LwdLinkAccept(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-ar
     cloud_boot_id: str = ""
     descriptor_revision: str = ""
     capability_digest: str = ""
+    mixed_structured_output: bool = False
 
 
 class LwdLinkReject(msgspec.Struct, tag=True, gc=False):  # type: ignore[call-arg]

@@ -47,15 +47,20 @@ class LwdEdgeWorkerProtocol(Protocol):
 
 
 def select_token_batch(logits: torch.Tensor, ranks: list[int]) -> list[int]:
-    """Batched rank→token lookup: one sort, one D2H sync for all rows.
-
-    logits [R,V] rows are sorted together;
-    sorted_idx[i, ranks[i]] is the token id at rank ranks[i] for row i.
-    Stable sorting preserves ascending token-ID order for equal logits.
-    """
-    _, sorted_idx = torch.sort(logits, dim=-1, descending=True, stable=True)
-    row = torch.arange(len(ranks), device=logits.device)
-    return sorted_idx[row, torch.tensor(ranks, device=logits.device)].tolist()
+    """Recover raw-rank rows and leave signed ordinals for grammar replay."""
+    if not ranks:
+        return []
+    codes = torch.tensor(ranks, device=logits.device)
+    selected = torch.full_like(codes, -1)
+    raw_rows = torch.nonzero(codes >= 0).squeeze(1)
+    if raw_rows.numel() > 0:
+        _, sorted_idx = torch.sort(
+            logits.index_select(0, raw_rows), dim=-1, descending=True, stable=True
+        )
+        selected[raw_rows] = sorted_idx.gather(
+            1, codes.index_select(0, raw_rows).unsqueeze(1)
+        ).squeeze(1)
+    return selected.tolist()
 
 
 class LwdEdgeExecutionMixin:

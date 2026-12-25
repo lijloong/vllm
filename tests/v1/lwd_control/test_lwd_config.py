@@ -48,6 +48,30 @@ def test_lwd_spec_factor_single_home():
     assert base.count("def lwd_spec_factor(") == 1
 
 
+def test_mixed_structured_output_feature_is_strict_and_disabled_by_default():
+    from vllm.config.lwd.topology import LwdFeatures
+
+    assert LwdFeatures().mixed_structured_output is False
+    assert LwdFeatures(mixed_structured_output=True).mixed_structured_output is True
+    with pytest.raises(ValueError):
+        LwdFeatures(mixed_structured_output=1)
+    assert LwdFeatures().mixed_asset_dir is None
+    assert (
+        LwdFeatures(mixed_asset_dir="/opt/mixed-assets").mixed_asset_dir
+        == "/opt/mixed-assets"
+    )
+    with pytest.raises(ValueError):
+        LwdFeatures(mixed_asset_dir="")
+    assert LwdFeatures().mixed_max_artifact_bytes == 32 * 1024 * 1024
+    assert (
+        LwdFeatures(mixed_max_artifact_bytes=64 * 1024 * 1024).mixed_max_artifact_bytes
+        == 64 * 1024 * 1024
+    )
+    for invalid in (0, -1, 1.0, 64 * 1024 * 1024 + 1):
+        with pytest.raises(ValueError):
+            LwdFeatures(mixed_max_artifact_bytes=invalid)
+
+
 def test_lwd_spec_factor_table():
     """表驱动:无 spec 配置/缺属性/None/0 恒 1;有 spec 为 k+1。
     语义对当:与旧 vllm/config/lwd.lwd_spec_factor 完全一致(部署上
