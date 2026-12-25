@@ -44,7 +44,6 @@ from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import (
     negotiate_lwd_protocol,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
-    GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     HEADER_CLOUD_ID,
     HEADER_EDGE_ID,
     HEADER_ENGINE_INDEX,
@@ -52,6 +51,7 @@ from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
     HEADER_PROBE_NONCE,
     HEADER_PROTOCOL,
     HEADER_REQUEST_ID,
+    LWD_REQUEST_EXECUTION_TIMEOUT_S,
     PROBE_HEADROOM_S,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
@@ -98,6 +98,7 @@ class LwdCloudControlBridge:
         self._static_plan_cloud = static_plan_cloud
         self._probe_futures: dict[str, tuple[int, asyncio.Future[LwdProbeResult]]] = {}
         self._usage_futures: dict[str, _LwdUsageRegistration] = {}
+        self._lwd_orphan_usage_events = 0
         self._prefix_nonce = 0
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()
@@ -263,7 +264,7 @@ class LwdCloudControlBridge:
         request_id: str,
         *,
         admission_timeout: float = _GATEWAY_USAGE_ADMISSION_TIMEOUT_S,
-        execution_timeout: float = GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
+        execution_timeout: float = LWD_REQUEST_EXECUTION_TIMEOUT_S,
         registration: _LwdUsageRegistration,
     ) -> LwdUsage | None:
         """Bound gateway admission and started execution independently."""
@@ -354,12 +355,25 @@ class LwdCloudControlBridge:
                 event.get("ok"),
                 event.get("engine_index"),
             )
-            if not registered or loop is None:
-                lwd_logger.warning(
-                    "[LWD][ctrl] orphan %s event req=%s (no waiter/loop)",
+            if loop is None:
+                if not self._closed:
+                    lwd_logger.warning(
+                        "[LWD][ctrl] %s event req=%s dropped: "
+                        "control event loop is unavailable",
+                        kind,
+                        request_id,
+                    )
+                if kind in ("usage", "usage_start"):
+                    self._lwd_note_orphan_usage(kind, event)
+                continue
+            if not registered:
+                lwd_logger.debug(
+                    "[LWD][ctrl] drop late %s event req=%s: waiter already released",
                     kind,
                     request_id,
                 )
+                if kind in ("usage", "usage_start"):
+                    self._lwd_note_orphan_usage(kind, event)
                 continue
             try:
                 loop.call_soon_threadsafe(self._deliver_event, event)
@@ -404,6 +418,33 @@ class LwdCloudControlBridge:
                 }
             )
 
+    def _lwd_note_orphan_usage(self, kind: str, event: dict[str, Any]) -> None:
+        """A usage event without a registration cannot be billed: the cloud
+        already released its finished record, so make the loss visible."""
+        if kind != "usage":
+            # usage_start without a registration is routine: the generation was
+            # superseded or aborted before activation.
+            lwd_logger.debug(
+                "[LWD][ctrl] usage_start without registration req=%s",
+                event.get("request_id"),
+            )
+            return
+        usage = event.get("usage")
+        with self._lock:
+            self._lwd_orphan_usage_events += 1
+            dropped = self._lwd_orphan_usage_events
+        lwd_logger.error(
+            "[LWD][ctrl] BILLING_ALERT orphan usage without registration req=%s "
+            "nonce=%s engine=%s prompt=%s completion=%s cached=%s dropped=%d",
+            event.get("request_id"),
+            event.get("prefix_nonce"),
+            event.get("engine_index"),
+            getattr(usage, "prompt_tokens", None),
+            getattr(usage, "completion_tokens", None),
+            getattr(usage, "cached_tokens", None),
+            dropped,
+        )
+
     def _deliver_event(self, event: dict[str, Any]) -> None:
         """Settle futures only on the event-loop thread."""
         kind = event.get("type")
@@ -426,8 +467,10 @@ class LwdCloudControlBridge:
             with self._lock:
                 registration = self._usage_futures.get(request_id)
             if registration is None:
+                self._lwd_note_orphan_usage(kind, event)
                 return
             if registration.prefix_nonce != event.get("prefix_nonce"):
+                self._lwd_note_orphan_usage(kind, event)
                 return
             if registration.engine_index != event.get("engine_index"):
                 if registration.gateway:
@@ -440,6 +483,7 @@ class LwdCloudControlBridge:
                     )
                     if not registration.future.done():
                         registration.future.set_result(None)
+                self._lwd_note_orphan_usage(kind, event)
                 return
             if kind == "usage_start":
                 registration.started.set()
@@ -818,9 +862,7 @@ def start_lwd_cloud_control_server(
     if lwd_config is None:
         return None, None
     coord_cfg = getattr(lwd_config, "coordination", None)
-    if lwd_config.role != "cloud":
-        return None, None
-    if coord_cfg is None or not coord_cfg.enabled:
+    if coord_cfg is None or not coord_cfg.enabled or lwd_config.role != "cloud":
         return None, None
 
     cloud_dps = tuple(lwd_config.instance.dp)
@@ -914,7 +956,8 @@ def start_lwd_cloud_control_server(
                 lwd_post_json(
                     dp.addr,
                     dp.coord_port,
-                    f"/v1/lwd/internal/connections/{command_type.removeprefix('membership_')}",
+                    f"/v1/lwd/internal/connections/"
+                    f"{command_type.removeprefix('membership_')}",
                     request.to_dict(),
                     coord_cfg.connect_timeout,
                 )

@@ -54,6 +54,8 @@ class LwdRangeNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-a
     seqno: int
     """Batch number pairing the batch with its data-plane transfer."""
     items: list[LwdRangeItem] = []
+    owner_epoch: int = 0
+    """Engine connection epoch that owns this range and its UP receive."""
     extra: _LwdExtraMap | None = None
 
 
@@ -229,7 +231,9 @@ class LwdFinishNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-
     extra: _LwdExtraMap | None = None
 
 
-class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+class LwdCloudParamsNotify(  # type: ignore[call-arg]
+    msgspec.Struct, gc=False, tag=True
+):
     """Cloud -> edge. Scheduling limits both sides must agree on.
 
     A mismatch does not break the link: it makes the cloud hold prefills and
@@ -253,7 +257,9 @@ class LwdCloudParamsNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[
     before READY, so both sides land on the same first row."""
 
 
-class LwdPrefixReadyNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+class LwdPrefixReadyNotify(  # type: ignore[call-arg]
+    msgspec.Struct, gc=False, tag=True
+):
     """Cloud -> edge. Result of one nonce-scoped prefix reservation."""
 
     request_id: str
@@ -301,11 +307,57 @@ class LwdC2eNotify(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg
     extra: _LwdExtraMap | None = None
 
 
+class LwdSeqnoDiscardRequest(  # type: ignore[call-arg]
+    msgspec.Struct, gc=False, tag=True
+):
+    """Ask the sender for metadata of every missing batch in [start, end)."""
+
+    channel: str
+    start_seqno: int
+    end_seqno: int
+    epoch: int = 0
+    extra: _LwdExtraMap | None = None
+
+
+class LwdSeqnoDiscardItem(msgspec.Struct, gc=False):  # type: ignore[call-arg]
+    """Metadata of one seqno inside a recovery interval."""
+
+    seqno: int
+    state: str
+    req_ids: list[str] = []
+    prefix_nonces: list[int] = []
+    hidden_num_elements: int = 0
+    range_items: list[LwdRangeItem] = []
+
+
+class LwdSeqnoDiscardResponse(  # type: ignore[call-arg]
+    msgspec.Struct, gc=False, tag=True
+):
+    """A complete metadata answer for [start, end); omitted seqnos are unknown."""
+
+    channel: str
+    start_seqno: int
+    end_seqno: int
+    epoch: int = 0
+    items: list[LwdSeqnoDiscardItem] = []
+    extra: _LwdExtraMap | None = None
+
+
+class LwdPing(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+    probe_id: int
+    extra: _LwdExtraMap | None = None
+
+
+class LwdPong(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
+    probe_id: int
+    extra: _LwdExtraMap | None = None
+
+
 class LwdCloudHeartbeat(msgspec.Struct, gc=False, tag=True):  # type: ignore[call-arg]
     """Cloud -> edge. Liveness keepalive of one cloud DP rank.
 
     The edge keeps per-connection liveness accounts: no beat within the
-    silent threshold (the edge engine's ``LWD_HELLO_SILENT_S``) is a
+    silent threshold (``LWD_PEER_PROGRESS_TIMEOUT_S``) is a
     silent verdict (the edge
     tears the data-plane
     links down and gates new requests until the next beat), and a
@@ -322,6 +374,9 @@ LwdEdgeToCloudMessage: TypeAlias = (
     | LwdAbortNotify
     | LwdGenChainNotify
     | LwdFinishNotify
+    | LwdSeqnoDiscardRequest
+    | LwdSeqnoDiscardResponse
+    | LwdPong
 )
 LwdCloudToEdgeMessage: TypeAlias = (
     LwdCloudParamsNotify
@@ -329,6 +384,9 @@ LwdCloudToEdgeMessage: TypeAlias = (
     | LwdC2eNotify
     | LwdPrefixReadyNotify
     | LwdRefillNotify
+    | LwdSeqnoDiscardResponse
+    | LwdSeqnoDiscardRequest
+    | LwdPing
 )
 LwdMessage: TypeAlias = LwdEdgeToCloudMessage | LwdCloudToEdgeMessage
 
@@ -413,9 +471,32 @@ def lwd_encode_message(
             for item in message.items
         ]
         message = msgspec.structs.replace(message, extra=message_extra, items=items)
+    elif isinstance(message, LwdSeqnoDiscardResponse):
+        items = []
+        for item in message.items:
+            range_items = [
+                msgspec.structs.replace(range_item, extra=_lwd_extra_fields(range_item))
+                for range_item in item.range_items
+            ]
+            items.append(msgspec.structs.replace(item, range_items=range_items))
+        message = msgspec.structs.replace(message, extra=message_extra, items=items)
     else:
         message = msgspec.structs.replace(message, extra=message_extra)
     return msgspec.msgpack.encode(message)
+
+
+def _lwd_decode_range_item_extras(message: LwdMessage) -> None:
+    if isinstance(message, LwdRangeNotify):
+        range_items = message.items
+    elif isinstance(message, LwdSeqnoDiscardResponse):
+        range_items = [
+            range_item for item in message.items for range_item in item.range_items
+        ]
+    else:
+        return
+    for item in range_items:
+        values = _lwd_decode_extra(item)
+        item.extra = LwdExtra(**values) if values else None
 
 
 def lwd_decode_edge_to_cloud(
@@ -426,10 +507,7 @@ def lwd_decode_edge_to_cloud(
     extra = LwdExtra(**_lwd_decode_extra(message))
     # Raw values reference the received packet. Keep only the decoded values.
     message.extra = None
-    if isinstance(message, LwdRangeNotify):
-        for item in message.items:
-            values = _lwd_decode_extra(item)
-            item.extra = LwdExtra(**values) if values else None
+    _lwd_decode_range_item_extras(message)
     return message, extra
 
 
@@ -446,4 +524,5 @@ def lwd_decode_cloud_to_edge(
             )
     extra = LwdExtra(**values)
     message.extra = None
+    _lwd_decode_range_item_extras(message)
     return message, extra

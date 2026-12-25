@@ -109,10 +109,11 @@ class _LwdEngineListener:
             )
         try:
             self._engine._lwd_on_payload(peer, payload)
-        except Exception as e:
-            # Keep the IO thread alive; the engine fails on its own thread.
-            lwd_logger.exception("[comm] handling a payload from %s failed", peer)
-            self._engine._lwd_fail(f"handling a payload from {peer}: {e!r}")
+        except Exception:
+            # A malformed or unsupported payload belongs to one peer/message.
+            # Keep the shared engine and control IO alive; business handlers
+            # perform request-scoped containment after successful decoding.
+            lwd_logger.exception("[comm] dropping invalid payload from %s", peer)
 
     def on_fatal(self, reason: str) -> None:
         # The plane has logged the crash.

@@ -136,6 +136,8 @@ class LwdHostLinkPlan:
     down_buffer_count: int
     qos: LwdQosDataPlane
     sidecar: bool
+    recv_pairing_timeout_s: float = 60.0
+    seqno_gap_timeout_s: float = 5.0
     backend: Literal["uct", "ucp"] = "uct"
 
 
@@ -395,6 +397,7 @@ def _register_peer_restart(
         handler(connection, channel, op, drop_early_recv)
 
     io.on_peer_restart(on_restart)
+    io.on_broken(lambda _error: on_restart())
 
 
 def _teardown_cloud_dp(cloud_id: int, dp_idx: int, reason: str) -> None:
@@ -528,6 +531,7 @@ def lwd_init_host_channels() -> None:
     )
 
     qos = _qos_data_plane()
+    host_plane = _host_plane()
     plan = LwdHostLinkPlan(
         role=role,
         device=get_current_vllm_config().device_config.device_type,
@@ -537,7 +541,9 @@ def lwd_init_host_channels() -> None:
         down_buffer_count=down_count,
         qos=qos,
         sidecar=_sidecar,
-        backend=getattr(_host_plane(), "backend", "uct"),
+        recv_pairing_timeout_s=host_plane.recv_pairing_timeout_s,
+        seqno_gap_timeout_s=host_plane.seqno_gap_timeout_s,
+        backend=getattr(host_plane, "backend", "uct"),
     )
     listener_conns = endpoint_conns
     if (
@@ -702,6 +708,8 @@ def _build_connection_ios(
                     # device-derived-source mismatch warning.
                     dp_addr=conn.edge.addr,
                     submit_wait_ready_s=LWD_SUBMIT_WAIT_READY_S,
+                    recv_pairing_timeout_s=plan.recv_pairing_timeout_s,
+                    seqno_gap_timeout_s=plan.seqno_gap_timeout_s,
                 ),
             )
             # Dynamic cloud sessions are reset by PREPARE before ZMQ admission.
@@ -995,6 +1003,11 @@ def lwd_get_host_io(
 
 
 def lwd_destroy_host_channels(timeout: float = 2.0) -> None:
+    # Queue-held snapshots belong to the data-plane service, not the IO registry.
+    # Drain them before stopping the senders that own the remaining snapshots.
+    from ..lwd_data_plane import lwd_get_data_plane
+
+    lwd_get_data_plane().shutdown(timeout=timeout)
     global _UCX_CHANNELS_INITIALIZED
     for key, io in list(_UCX_IOS.items()):
         try:
