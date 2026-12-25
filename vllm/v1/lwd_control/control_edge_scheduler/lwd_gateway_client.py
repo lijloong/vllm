@@ -16,8 +16,9 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_client import (
     _iter_sse_data,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
-    GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     HEADER_USAGE_EXECUTION_TIMEOUT_MS,
+    LWD_REQUEST_EXECUTION_PER_TOKEN_S,
+    LWD_REQUEST_EXECUTION_TIMEOUT_S,
     LwdPrefixManifest,
     LwdProbeResult,
 )
@@ -39,10 +40,8 @@ class LwdGatewayClient(LwdEdgePrefixClient):
     def _usage_execution_timeout_ms(self, max_tokens: int | None) -> int:
         if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 0):
             raise ValueError("max_tokens must be a non-negative integer or None")
-        output_allowance_s = max_tokens or 0
-        return math.ceil(
-            (GATEWAY_USAGE_EXECUTION_TIMEOUT_S + output_allowance_s) * 1000
-        )
+        output_allowance_s = (max_tokens or 0) * LWD_REQUEST_EXECUTION_PER_TOKEN_S
+        return math.ceil((LWD_REQUEST_EXECUTION_TIMEOUT_S + output_allowance_s) * 1000)
 
     def _decode_probe(self, message: Mapping[str, Any]) -> LwdProbeResult:
         return LwdProbeResult.from_gateway_control_message(message)

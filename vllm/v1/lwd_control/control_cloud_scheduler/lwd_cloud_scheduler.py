@@ -291,7 +291,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         self._lwd_refill_gate.discard(request_id)
         self.lwd_prefix_hits[request_id] = pending.hit_tokens
         if request is not None:
-            request.lwd_resume_cap_tokens = pending.hit_tokens  # type: ignore[attr-defined]
+            request.lwd_resume_cap_tokens = (  # type: ignore[attr-defined]
+                pending.hit_tokens
+            )
 
     def _lwd_collect_prefill_windows(self, room: int) -> list[_LwdPrefillWindow]:
         windows: list[_LwdPrefillWindow] = []
@@ -359,7 +361,9 @@ class LwdCloudScheduler(LwdBaseScheduler):
         total_windows = sum(window.num_rows for window in windows)
         request_ids = decode_ids + [window.request.request_id for window in windows]
         for window in windows:
-            window.request.lwd_window_cap = window.num_rows  # type: ignore[attr-defined]
+            window.request.lwd_window_cap = (  # type: ignore[attr-defined]
+                window.num_rows
+            )
         try:
             return self._lwd_schedule(
                 request_ids,

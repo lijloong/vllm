@@ -27,11 +27,11 @@ from vllm.v1.lwd_control.control_cloud_scheduler.lwd_cloud_control import (
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import wrap_req_id
 from vllm.v1.lwd_control.lwd_comm.lwd_mm_identity import mm_abi_header_value
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import (
-    GATEWAY_USAGE_EXECUTION_TIMEOUT_S,
     HEADER_EDGE_ID,
     HEADER_MM_ABI,
     HEADER_PROTOCOL,
     HEADER_USAGE_EXECUTION_TIMEOUT_MS,
+    LWD_REQUEST_EXECUTION_TIMEOUT_S,
     PROTOCOL_VERSION,
     PROTOCOL_VERSION_MM,
     LwdPrefixManifest,
@@ -90,7 +90,7 @@ def _parse_usage_execution_timeout(headers: Mapping[str, str]) -> float:
     normalized = {k.lower(): v for k, v in headers.items()}
     raw = normalized.get(HEADER_USAGE_EXECUTION_TIMEOUT_MS.lower())
     if raw is None:
-        return GATEWAY_USAGE_EXECUTION_TIMEOUT_S
+        return LWD_REQUEST_EXECUTION_TIMEOUT_S
     timeout_ms = _required_decimal_header(normalized, HEADER_USAGE_EXECUTION_TIMEOUT_MS)
     if timeout_ms == 0:
         raise ValueError(
