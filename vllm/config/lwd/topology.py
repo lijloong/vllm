@@ -30,6 +30,10 @@ LwdCount = Annotated[int, Field(strict=True, ge=1)]
 LwdPort = Annotated[int, Field(strict=True, ge=1, le=65535)]
 LwdString = Annotated[StrictStr, Field(pattern=r"\S")]
 LwdPositiveSeconds = Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)]
+# One progress bound for peer liveness and a posted data-plane receive: a peer
+# that neither produces control/business activity nor satisfies the pending
+# receive for this long is no longer considered to be making progress.
+LWD_PEER_PROGRESS_TIMEOUT_S = 10.0
 
 
 def _canonical_json(payload: dict[str, Any]) -> bytes:
@@ -146,6 +150,22 @@ class LwdHostDataPlane:
     classic UCP worker/ep (UHC1 wire; where the network allows UCP
     wireup, e.g. same-rack test beds). Both peers of a link must
     match."""
+
+    seqno_gap_timeout_s: LwdPositiveSeconds = 5.0
+    """Bounded wait before querying the whole missing control interval."""
+
+    control_query_timeout_s: LwdPositiveSeconds = 10.0
+    """Bounded wait for each seqno metadata query before a bounded retry."""
+
+    recv_pairing_timeout_s: LwdPositiveSeconds = 100.0
+    """Bounded wait for one posted host receive before directed cancellation.
+
+    Kept below the default 120s request-progress watchdog so transport
+    recovery (skip + late ACK) runs before the request-level timeout aborts
+    unrelated requests queued behind the same receive sequence."""
+
+    request_progress_idle_timeout_s: LwdPositiveSeconds = 120.0
+    """Shared UP/DOWN request-progress and deferred-send-slot timeout."""
 
 
 LWD_API_BIND_BASE_PORT_DEFAULT = 61000
@@ -371,6 +391,9 @@ class LwdCoordination:
     address is not assigned to any local interface."""
     # Cloud-side fields
     listen_host: LwdString = "0.0.0.0"
+    prefix_negotiation_timeout_s: LwdPositiveSeconds = 90.0
+    """Maximum wait from prefix reservation to the first valid Range, and from
+    a refill request to the edge's refill rows."""
     probe_poll_budget: Annotated[int, Field(strict=True, gt=0)] = 32
     # Shared
     connect_timeout: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = (

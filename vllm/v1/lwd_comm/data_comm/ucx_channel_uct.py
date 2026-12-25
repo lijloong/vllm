@@ -72,7 +72,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from vllm.lwd_logger import lwd_logger
+from vllm.logger import init_logger
+from vllm.lwd_logger import lwd_file_logger, lwd_logger
 from vllm.v1.lwd_comm.data_comm import sock as _sock
 from vllm.v1.lwd_comm.data_comm.uct import (
     _UCS_OK,
@@ -90,7 +91,9 @@ from vllm.v1.lwd_comm.data_comm.uct_link import (
     parse_caps_mtu,
 )
 from vllm.v1.lwd_comm.data_comm.ucx_pool import LwdUcxBlock, LwdUcxBlockPool
+from vllm.v1.lwd_fault_injection import lwd_recv_drop
 
+logger = init_logger(__name__)
 
 class LwdHostDoneEvent:
     """Completion event for a send future (host side, device-agnostic).
@@ -177,7 +180,7 @@ class LwdUcxConfig:
     dp_addr:       the yaml edges.dp[].addr of this link's edge DP --
                     mismatch-only watchdog, never bound: when the
                     device-derived source differs from it, a WARNING
-                    fires through lwd_logger (see
+                    fires through the standard vllm logger (see
                     uct.warn_source_mismatch).
     """
 
@@ -194,6 +197,7 @@ class LwdUcxConfig:
     pool_staging: bool = False
     bind_host: str = ""
     dp_addr: str = ""
+    slot_send_timeout_s: float = 120.0
 
 
 # --------------------------------------------------------------------- #
@@ -201,6 +205,7 @@ class LwdUcxConfig:
 # --------------------------------------------------------------------- #
 _TAG_ACK = 1 << 61
 _TAG_DOORBELL = 1 << 62
+_TAG_RETIRE = 1 << 63
 _TAG_USER_MAX = (1 << 61) - 1
 
 # doorbell: tag, size, flags (bit0 = targeted -- the data was put straight
@@ -208,6 +213,7 @@ _TAG_USER_MAX = (1 << 61) - 1
 _DB = struct.Struct("!QQB")
 _DB_TARGETED = 1
 _AKP = struct.Struct("!Q")
+_RETIRE = struct.Struct("!QQ")
 
 # --------------------------------------------------------------------- #
 # Pre-published receive targets (UCP-rndv zero-copy scheme) over the     #
@@ -357,6 +363,11 @@ class LwdUcxOp:
         "_ref",
         "_into_addr",
         "_into_cap",
+        "op_id",
+        "cancelled",
+        "link_broken",
+        "slot_defer_started_s",
+        "slot_blocking_tag",
     )
 
     def __init__(
@@ -376,6 +387,11 @@ class LwdUcxOp:
         self._ref = ref
         self._into_addr = into_addr
         self._into_cap = into_cap
+        self.op_id = id(self)
+        self.cancelled = False
+        self.link_broken = False
+        self.slot_defer_started_s: float | None = None
+        self.slot_blocking_tag: int | None = None
 
     def _finish(
         self,
@@ -433,6 +449,7 @@ class LwdUcxChannel:
     def __init__(self, cfg: LwdUcxConfig | None = None, *, name: str = "") -> None:
         c = cfg or LwdUcxConfig()
         self._block_bytes = max(1, int(c.block_mb)) << 20
+        self._slot_send_timeout_s = c.slot_send_timeout_s
         self._n_blocks = max(2, int(c.n_blocks))
         self._cfg_traffic_class = c.traffic_class
         self._cfg_sl = c.sl
@@ -457,6 +474,15 @@ class LwdUcxChannel:
         self._expects_t0 = 0.0
         self._early: dict[int, deque[bytes]] = {}
         self._early_count = 0
+        self._early_cb: Callable[[int, int], None] | None = None
+        self._recv_tombstones: dict[int, int] = {}
+        # Retire may overtake the corresponding tombstone. Remember a bounded
+        # (tag, epoch) ledger so a later same-generation tombstone is a no-op.
+        self._recv_retired: dict[int, int] = {}
+        self._epoch = 0
+        # In-flight send ops are failed by link break/replacement, matching the
+        # UCP backend's _send_reqs contract.
+        self._send_ops: set[LwdUcxOp] = set()
         # slot leases released by the consumer: (gen, tag) pairs
         # ACKed from the IO loop (UCT posts must stay single-threaded)
         self._ack_todo: deque[int] = deque()
@@ -478,6 +504,7 @@ class LwdUcxChannel:
         self._put_armed = False
         self._slot_last: dict[int, int] = {}
         self._slot_acked: dict[int, int] = {}
+        self._slot_wait_logged: set[tuple[int, int]] = set()
 
         # user callbacks
         self._broken_cb: Callable[[BaseException], None] | None = None
@@ -583,6 +610,7 @@ class LwdUcxChannel:
         *,
         ref: Any = None,
         cb: Callable[[LwdUcxOp], None] | None = None,
+        epoch: int | None = None,
     ) -> LwdUcxOp:
         self._check_open()
         _check_tag(tag)
@@ -591,17 +619,22 @@ class LwdUcxChannel:
         if not addr:
             raise ValueError(f"addr {addr!r} invalid")
         op = LwdUcxOp(tag, cb=cb, ref=ref)
-        self._q.put(("send", tag, addr, size, op))
+        self._q.put(("send", tag, addr, size, epoch, op))
         return op
 
     def send_bytes(
-        self, tag: int, data: bytes, *, cb: Callable[[LwdUcxOp], None] | None = None
+        self,
+        tag: int,
+        data: bytes,
+        *,
+        cb: Callable[[LwdUcxOp], None] | None = None,
+        epoch: int | None = None,
     ) -> LwdUcxOp:
         self._check_open()
         _check_tag(tag)
         addr = ctypes.cast(ctypes.c_char_p(data), ctypes.c_void_p).value
         op = LwdUcxOp(tag, cb=cb, ref=data)
-        self._q.put(("send", tag, addr, len(data), op))
+        self._q.put(("send", tag, addr, len(data), epoch, op))
         return op
 
     def acquire_staging(self) -> LwdUcxBlock:
@@ -644,6 +677,10 @@ class LwdUcxChannel:
 
     def on_broken(self, cb: Callable[[BaseException], None]) -> None:
         self._broken_cb = cb
+
+    def on_early(self, cb: Callable[[int, int], None]) -> None:
+        """Notify the host watchdog of an early frame and its transport epoch."""
+        self._early_cb = cb
 
     def on_peer_restart(self, cb: Callable[[], None]) -> None:
         self._restart_cb = cb
@@ -718,9 +755,12 @@ class LwdUcxChannel:
                 task = self._q.get_nowait()
             except queue.Empty:
                 break
-            if task is not None:
+            if task is not None and task[0] in ("send", "recv"):
                 with contextlib.suppress(Exception):
-                    task[-1]._finish(error=err)
+                    if task[0] == "send" and self._send_is_stale(task[-2]):
+                        self._finish_stale_send(task[-1])
+                    else:
+                        task[-1]._finish(error=err)
         for q in self._expects.values():
             for op in q:
                 with contextlib.suppress(Exception):
@@ -834,7 +874,7 @@ class LwdUcxChannel:
         # every stage below logs its own completion, and the except logs
         # the full traceback: the supervisor retries silently otherwise
         # and a half-built link leaves no trace of WHY
-        lwd_logger.info(
+        lwd_file_logger.info(
             "[ucx-chan][hs] %s: building link towards %s:%d",
             self._name,
             host,
@@ -891,7 +931,7 @@ class LwdUcxChannel:
             if self._cfg_traffic_class is not None:
                 _sock.c_set_tos(fd, self._cfg_traffic_class)
             _sock.c_connect_timeout(fd, host, port, self._hs_timeout_s)
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: TCP connected to %s:%d",
                 self._name,
                 host,
@@ -908,7 +948,7 @@ class LwdUcxChannel:
                 link.caps_blob,
             )
             _sock.c_send_bytes(fd, mine)
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: hello sent (%d bytes, %d slots)",
                 self._name,
                 len(mine),
@@ -920,7 +960,7 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: peer hello parsed (max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -938,7 +978,7 @@ class LwdUcxChannel:
             # the body starts after the fixed header: the peer's
             # pack_addresses() blob is the first part of the caps
             link.connect_peer(caps)
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up",
                 self._name,
             )
@@ -993,7 +1033,7 @@ class LwdUcxChannel:
                 hdr, self._block_bytes, self._token
             )
             caps = _hs_recv_exact(fd, caps_len) if caps_len else b""
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: peer hello parsed (serve: max_msg=%d "
                 "session=%d n_slots=%d caps_len=%d am_max %d->%d)",
                 self._name,
@@ -1018,7 +1058,7 @@ class LwdUcxChannel:
             link.peer_am_max = peer_am
             link.set_peer_caps(n_slots, caps)
             link.connect_peer(caps)
-            lwd_logger.info(
+            lwd_file_logger.info(
                 "[ucx-chan][hs] %s: uct_ep_connect_to_ep done -- link up (serve)",
                 self._name,
             )
@@ -1088,23 +1128,31 @@ class LwdUcxChannel:
                 break
             if task is not None:
                 if not self._ready.is_set() or self._broken:
-                    task[-1]._finish(
-                        error=RuntimeError(
-                            f"ucx channel {self._name} not available ("
-                            + (
-                                "first connect pending)"
-                                if not self._ready.is_set()
-                                else "reconnecting)"
+                    if task[0] in ("send", "recv"):
+                        if task[0] == "send" and self._send_is_stale(task[-2]):
+                            self._finish_stale_send(task[-1])
+                            continue
+                        task[-1]._finish(
+                            error=RuntimeError(
+                                f"ucx channel {self._name} not available ("
+                                + (
+                                    "first connect pending)"
+                                    if not self._ready.is_set()
+                                    else "reconnecting)"
+                                )
                             )
                         )
-                    )
                     continue
                 try:
                     self._dispatch(task)
                 except Exception as exc:  # noqa: BLE001
                     self._broken = True
                     self._broken_event.set()
-                    task[-1]._finish(error=exc)
+                    if task[0] in ("send", "recv"):
+                        task[-1].link_broken = True
+                        if task[0] == "send":
+                            self._send_ops.discard(task[-1])
+                        task[-1]._finish(error=exc)
                     lwd_logger.error("[ucx-chan] %s broken: %r", self._name, exc)
             try:
                 self._progress_link()
@@ -1163,7 +1211,7 @@ class LwdUcxChannel:
                 tag, addr, rkey_len = _tgt_hdr_parse(hdr)
                 rkey = _hs_recv_exact(fd, rkey_len) if rkey_len else b""
                 link.add_peer_target(tag, addr, rkey)
-                lwd_logger.info(
+                lwd_file_logger.info(
                     "[ucx-chan][tgt] %s peer target tag=%d addr=%#x "
                     "(direct put enabled)",
                     self._name,
@@ -1193,23 +1241,71 @@ class LwdUcxChannel:
         self._ep_err = status
         lwd_logger.error("[ucx-chan] %s ep error status=%d", self._name, status)
 
+    def _send_is_stale(self, epoch: int | None) -> bool:
+        return epoch is not None and epoch != self._epoch
+
+    @staticmethod
+    def _finish_stale_send(op: LwdUcxOp) -> None:
+        # The host maps directed cancellation to LwdSeqnoDiscarded. Never
+        # turn an old snapshot into a send on a replacement link.
+        op.cancelled = True
+        op._finish(error=RuntimeError(f"send seqno {op.tag} discarded: stale epoch"))
+
+    def _discard_queued_sends(self) -> None:
+        """Drop every pre-adoption send, including legacy sends without an epoch."""
+        retained = []
+        while True:
+            try:
+                task = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if task is not None and task[0] == "send":
+                self._finish_stale_send(task[-1])
+            else:
+                retained.append(task)
+        for task in retained:
+            self._q.put(task)
+
     def _dispatch(self, task: tuple) -> None:
-        if task[0] == "send":
-            _, tag, addr, size, op = task
-            self._do_send(tag, addr, size, op)
-        else:
+        kind = task[0]
+        if kind == "send":
+            _, tag, addr, size, epoch, op = task
+            self._do_send(tag, addr, size, op, epoch=epoch)
+        elif kind == "recv":
             _, tag, op = task
             self._do_recv(tag, op)
+        elif kind == "discard_recv":
+            _, tag, op_id, epoch = task
+            self._do_discard_recv(tag, op_id, epoch)
+        elif kind == "retire_tombstone":
+            _, tag, epoch = task
+            self._send_retire(tag, epoch)
+        else:
+            _, tag, epoch = task
+            self._mark_recv_tombstone(tag, epoch)
+            early = self._early.pop(tag, None)
+            if early:
+                self._early_count -= len(early)
+            lwd_logger.info(
+                "[ucx-chan] %s recv tombstone installed tag=%d epoch=%d "
+                "early_dropped=%d early_remaining=%d",
+                self._name,
+                tag,
+                epoch,
+                len(early) if early else 0,
+                self._early_count,
+            )
 
     def _adopt_link(self, link: _Link) -> None:
         """Swap links inside the IO thread: tear down the old one, reset
         state, become available again."""
         self._broken_event.clear()
         try:
-            if self._expects:
-                self._fail_all_pending(
-                    RuntimeError("link replaced: in-flight ops dropped")
-                )
+            if self._gen > 0:
+                # A replacement invalidates every old-session send, even when
+                # all posted ops completed and only the software queue remains.
+                self._fail_all_pending(RuntimeError("link replaced: old sends dropped"))
+                self._discard_queued_sends()
             old = self._link
             self._link = None
             if old is not None:
@@ -1232,6 +1328,7 @@ class LwdUcxChannel:
             self._put_armed = link.peer_n_slots > 0
             self._slot_last.clear()
             self._slot_acked.clear()
+            self._slot_wait_logged.clear()
             restart = (
                 self._peer_session != 0 and self._peer_session != link.peer_session
             )
@@ -1286,10 +1383,24 @@ class LwdUcxChannel:
     # ------------------------------------------------------------------ #
     # Send path                                                          #
     # ------------------------------------------------------------------ #
-    def _do_send(self, tag: int, addr: int, size: int, op: LwdUcxOp) -> None:
+    def _do_send(
+        self,
+        tag: int,
+        addr: int,
+        size: int,
+        op: LwdUcxOp,
+        *,
+        epoch: int | None = None,
+    ) -> None:
         link = self._link
         if link is None:
             raise RuntimeError("no link")
+        # This is the real commit point: link adoption and epoch advancement
+        # both run on this same IO thread, so no reconnect can interleave the
+        # check and the transport post below.
+        if self._send_is_stale(epoch):
+            self._finish_stale_send(op)
+            return
         if self._peer_max_msg and size > self._peer_max_msg:
             op._finish(
                 error=RuntimeError(f"size {size} > peer max_msg {self._peer_max_msg}")
@@ -1319,11 +1430,13 @@ class LwdUcxChannel:
                     )
                 )
                 return
-            self._put_send(link, tag, addr, size, op)
+            self._send_ops.add(op)
+            self._put_send(link, tag, addr, size, op, epoch)
             return
         # eager: the staging block is already registered (UCT memh), so
         # am_zcopy is zero-copy; for send_bytes the buffer is unregistered,
         # so we go through am_bcopy (UCT copies it internally)
+        self._send_ops.add(op)
         if blk is not None:
             link.am_zcopy_send(tag, addr, size, blk.index, op)
         else:
@@ -1342,8 +1455,32 @@ class LwdUcxChannel:
                 return self._pool.blocks[idx]
         return None
 
+    def _finish_slot_timeout(self, op: LwdUcxOp, slot: int) -> None:
+        blocking_tag = op.slot_blocking_tag
+        error = RuntimeError(
+            f"send seqno {op.tag} timed out after {self._slot_send_timeout_s:.1f}s "
+            f"waiting for slot {slot} ACK from seqno {blocking_tag}"
+        )
+        logger.error("[ucx-chan] %s %s", self._name, error)
+        self._slot_wait_logged.discard((slot, op.tag))
+        self._send_ops.discard(op)
+        op._finish(error=error)
+        # The current frame was never posted. If its original blocker is still
+        # unresolved, no later send on this slot can be safe either.
+        if (
+            blocking_tag is not None
+            and self._slot_acked.get(slot, -1) < blocking_tag
+        ):
+            self._fail_all_pending(error)
+
     def _put_send(
-        self, link: _Link, tag: int, addr: int, size: int, op: LwdUcxOp
+        self,
+        link: _Link,
+        tag: int,
+        addr: int,
+        size: int,
+        op: LwdUcxOp,
+        epoch: int | None,
     ) -> None:
         """Large frame: one-sided RDMA WRITE into the peer's slot, then a
         doorbell AM. Slot reuse is gated by the receiver's ACK."""
@@ -1373,15 +1510,46 @@ class LwdUcxChannel:
             )
             return
         slot = tag % link.peer_n_slots
-        while (
+        if (
             slot in self._slot_last
             and self._slot_acked.get(slot, -1) < self._slot_last[slot]
         ):
-            if self._broken or self._stopped or self._link is not link:
-                raise RuntimeError(f"put slot {slot} wait aborted (link changed)")
-            if not link.progress():
-                time.sleep(0.0002)
+            # Never park the only IO thread on one missing ACK: it must keep
+            # receiving ACKs and dispatching unrelated sends. The operation and
+            # its staging lease stay alive in the queue until the slot opens.
+            now = time.monotonic()
+            if op.slot_defer_started_s is None:
+                op.slot_defer_started_s = now
+                op.slot_blocking_tag = self._slot_last[slot]
+            elif now - op.slot_defer_started_s >= self._slot_send_timeout_s:
+                self._finish_slot_timeout(op, slot)
+                return
+            wait_key = (slot, tag)
+            if wait_key not in self._slot_wait_logged:
+                self._slot_wait_logged.add(wait_key)
+                lwd_logger.warning(
+                    "[ucx-chan] %s put deferred tag=%d slot=%d last=%d acked=%d",
+                    self._name,
+                    tag,
+                    slot,
+                    self._slot_last[slot],
+                    self._slot_acked.get(slot, -1),
+                )
+            self._q.put(("send", tag, addr, size, epoch, op))
+            return
+        wait_key = (slot, tag)
+        if wait_key in self._slot_wait_logged:
+            self._slot_wait_logged.discard(wait_key)
+            lwd_logger.info(
+                "[ucx-chan] %s put resumed tag=%d slot=%d acked=%d",
+                self._name,
+                tag,
+                slot,
+                self._slot_acked.get(slot, -1),
+            )
         self._slot_last[slot] = tag
+        op.slot_defer_started_s = None
+        op.slot_blocking_tag = None
         # stripe the frame across the ep set (UCP lane semantics: lane i
         # rides path i); the slot rotates the starting ep so concurrent
         # slots start on different QPs; the receiving side is
@@ -1415,12 +1583,21 @@ class LwdUcxChannel:
             if ack_tag > self._slot_acked.get(slot, -1):
                 self._slot_acked[slot] = ack_tag
             return
-        self._deliver(tag & _TAG_USER_MAX, data)
+        if tag & _TAG_RETIRE:
+            retire_tag, epoch = _RETIRE.unpack(data[: _RETIRE.size])
+            self._retire_recv_tombstone(retire_tag, epoch)
+            return
+        user_tag = tag & _TAG_USER_MAX
+        if self._recv_drop_requested(user_tag):
+            return
+        self._deliver(user_tag, data)
 
     def _settle_targeted(self, tag: int, size: int) -> None:
         """Complete a pending recv_into whose consumer buffer the peer
         filled directly -- the data is already in place, so only the
         bookkeeping remains (no copy, no ACK, no slot)."""
+        if tag in self._recv_tombstones:
+            return
         q = self._expects.get(tag)
         if not q:
             lwd_logger.error(
@@ -1449,9 +1626,20 @@ class LwdUcxChannel:
         copy -- the pending recv_into op is already satisfied); the slot
         path copies out of the pool block and ACKs."""
         if targeted:
+            if self._recv_drop_requested(tag):
+                return
             self._settle_targeted(tag, size)
             return
+        drop_ack = False
         try:
+            if tag in self._recv_tombstones:
+                return
+            # Drop before either the fast (pending recv, slot view) or the
+            # early-store branch below.  Also skip the ACK so the sender's
+            # slot gating sees the same loss the receiver sees.
+            if self._recv_drop_requested(tag):
+                drop_ack = True
+                return
             if size > self._block_bytes:
                 raise ConnectionError(
                     f"doorbell size {size} > block {self._block_bytes} on {self._name}"
@@ -1486,8 +1674,17 @@ class LwdUcxChannel:
             self._fail_all_pending(exc)
             return
         finally:
-            if not self._broken:
+            if not self._broken and not drop_ack:
                 self._send_ack(tag)
+
+    def _recv_drop_requested(self, tag: int) -> bool:
+        if tag in self._recv_tombstones:
+            return False
+        return lwd_recv_drop.should_drop_data(
+            channel=getattr(self, "lwd_recv_drop_channel", None),
+            seqno=tag,
+            connection=getattr(self, "lwd_recv_drop_connection", None),
+        )
 
     def _send_ack(self, tag: int) -> None:
         link = self._link
@@ -1504,6 +1701,110 @@ class LwdUcxChannel:
         buf = bytearray(_DB.size)
         _DB.pack_into(buf, 0, tag, size, _DB_TARGETED if targeted else 0)
         link.am_bcopy_send(tag | _TAG_DOORBELL, bytes(buf), None)
+
+    def _send_retire(self, tag: int, epoch: int) -> None:
+        link = self._link
+        if link is None:
+            return
+        buf = bytearray(_RETIRE.size)
+        _RETIRE.pack_into(buf, 0, tag, epoch)
+        link.am_bcopy_send(tag | _TAG_RETIRE, bytes(buf), None)
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    def discard_recv(self, tag: int, op_id: int, *, epoch: int = 0) -> None:
+        """Cancel one software receive on the IO thread and drop its late frame."""
+        self._check_open()
+        _check_tag(tag)
+        self._q.put(("discard_recv", tag, op_id, epoch))
+
+    def add_recv_tombstone(self, tag: int, *, epoch: int = 0) -> None:
+        self._check_open()
+        _check_tag(tag)
+        self._q.put(("tombstone", tag, epoch))
+
+    def ack_recv_skipped(self, tag: int) -> None:
+        """Release the peer's send-slot lease for an abandoned receive tag.
+
+        Gap recovery can discard a seqno whose data frame was dropped before
+        ``_on_doorbell`` delivered it (and therefore before the normal ACK).
+        The sender gates slot reuse on that ACK, so a discarded receive must
+        still release the corresponding tag lease.  Queue it for the IO thread:
+        UCT active messages are serialized there.
+        """
+        _check_tag(tag)
+        self._ack_todo.append((self._gen, tag))
+
+    def retire_recv_tombstone(self, tag: int, epoch: int) -> None:
+        """Tell the peer that this send either completed or converged to failure."""
+        self._check_open()
+        _check_tag(tag)
+        self._q.put(("retire_tombstone", tag, epoch))
+
+    def _remember_retire(self, tag: int, epoch: int) -> None:
+        previous = self._recv_retired.get(tag)
+        if previous is not None and previous >= epoch:
+            return
+        self._recv_retired.pop(tag, None)
+        while len(self._recv_retired) >= self._early_max:
+            # Early notices are only an optimization for convergence. Evict the
+            # oldest one rather than failing an otherwise healthy link.
+            self._recv_retired.pop(next(iter(self._recv_retired)))
+        self._recv_retired[tag] = epoch
+
+    def _retire_recv_tombstone(self, tag: int, epoch: int) -> None:
+        if self._recv_tombstones.get(tag) == epoch:
+            self._recv_tombstones.pop(tag, None)
+        # Record non-early retires too: a duplicate same-epoch add must not
+        # recreate a tombstone that has already converged. Different epochs
+        # are never removed here.
+        self._remember_retire(tag, epoch)
+
+    def _mark_recv_tombstone(self, tag: int, epoch: int) -> None:
+        retired = self._recv_retired.get(tag)
+        current = self._recv_tombstones.get(tag)
+        if current is not None and current > epoch:
+            return
+        if retired is not None:
+            if retired >= epoch:
+                if retired == epoch and current is not None and current < epoch:
+                    self._recv_tombstones.pop(tag, None)
+                return
+            self._recv_retired.pop(tag, None)
+        self._recv_tombstones[tag] = epoch
+        if len(self._recv_tombstones) > self._early_max:
+            self._fail_all_pending(
+                RuntimeError("recv tombstone limit exceeded; reset required")
+            )
+
+    def _do_discard_recv(self, tag: int, op_id: int, epoch: int) -> None:
+        pending = self._expects.get(tag)
+        if not pending:
+            return
+        for op in pending:
+            if op.op_id == op_id:
+                self._mark_recv_tombstone(tag, epoch)
+                pending.remove(op)
+                op.cancelled = True
+                op._finish(error=RuntimeError(f"recv seqno {tag} discarded on timeout"))
+                if not pending:
+                    self._expects.pop(tag, None)
+                if not self._expects:
+                    self._expects_t0 = 0.0
+                if not self._broken:
+                    # The timed-out frame never got its normal doorbell ACK.
+                    # Release the sender's slot lease now; waiting for the
+                    # higher-level skip path can arrive too late for queued
+                    # batches and lets request watchdogs abort unrelated work.
+                    self._send_ack(tag)
+                    lwd_logger.info(
+                        "[ucx-chan] %s recv timeout released sender slot tag=%d",
+                        self._name,
+                        tag,
+                    )
+                return
 
     def _do_recv(self, tag: int, op: LwdUcxOp) -> None:
         q = self._early.get(tag)
@@ -1527,7 +1828,9 @@ class LwdUcxChannel:
                 with contextlib.suppress(Exception):
                     link.publish_target(tag, op._into_addr, op._into_cap)
 
-    def _deliver(self, tag: int, data: bytes) -> None:
+    def _deliver(self, tag: int, data: bytes | memoryview) -> None:
+        if tag in self._recv_tombstones:
+            return
         q = self._expects.get(tag)
         if q:
             op = q.popleft()
@@ -1537,21 +1840,26 @@ class LwdUcxChannel:
             if not self._expects:
                 self._expects_t0 = 0.0
             return
+        # Overflow is a protocol failure: evicting an old frame would create
+        # another unrecoverable seqno hole behind the current one.
         if self._early_count >= self._early_max:
-            old_tag = next(t for t, dq in self._early.items() if dq)
-            lwd_logger.warning(
-                "[ucx-chan] %s early store full (%d): drop tag=%d",
-                self._name,
-                self._early_max,
-                old_tag,
+            self._fail_all_pending(
+                RuntimeError(
+                    f"early store full ({self._early_max}); refusing to evict tag"
+                )
             )
-            dq = self._early[old_tag]
-            dq.popleft()
-            self._early_count -= 1
-            if not dq:
-                del self._early[old_tag]
+            return
+        if isinstance(data, memoryview):
+            data = bytes(data)
         self._early.setdefault(tag, deque()).append(data)
         self._early_count += 1
+        if self._early_cb is not None:
+            try:
+                self._early_cb(tag, self._epoch)
+            except Exception:
+                lwd_logger.exception(
+                    "[ucx-chan] %s early-frame callback failed", self._name
+                )
 
     def _settle(self, op: LwdUcxOp, data: bytes | memoryview) -> None:
         if op._into_addr:
@@ -1573,9 +1881,18 @@ class LwdUcxChannel:
     # ------------------------------------------------------------------ #
     def _fail_all_pending(self, error: BaseException) -> None:
         self._broken = True
+        self._epoch += 1
+        self._recv_tombstones.clear()
+        self._recv_retired.clear()
+        for op in tuple(self._send_ops):
+            with contextlib.suppress(Exception):
+                op.link_broken = True
+                op._finish(error=error)
+        self._send_ops.clear()
         for q in self._expects.values():
             for op in q:
                 with contextlib.suppress(Exception):
+                    op.link_broken = True
                     op._finish(error=error)
         self._expects.clear()
         self._expects_t0 = 0.0
@@ -1583,6 +1900,7 @@ class LwdUcxChannel:
         self._early_count = 0
         self._slot_last.clear()
         self._slot_acked.clear()
+        self._slot_wait_logged.clear()
         self._broken_event.set()
         lwd_logger.error(
             "[ucx-chan] %s broken (%s): %r",
@@ -1815,6 +2133,7 @@ class _Link:
         bytes sent (already copied), so completion is immediate."""
         self._link.am_bcopy(tag, payload)
         if op is not None:
+            self._ch._send_ops.discard(op)
             op._finish(size=len(payload))
 
     def am_zcopy_send(
@@ -1823,7 +2142,13 @@ class _Link:
         """Eager frame from a registered block: zero-copy AM. The op
         completes on the zcopy completion (fires inside progress)."""
 
-        def _done() -> None:
+        def _done(status: int) -> None:
+            if status != _UCS_OK:
+                self._ch._fail_all_pending(
+                    RuntimeError(f"UCT AM zcopy completion failed status={status}")
+                )
+                return
+            self._ch._send_ops.discard(op)
             op._finish(size=size)
 
         self._link.am_zcopy(tag, addr, size, blk_index, _done)
@@ -1846,7 +2171,13 @@ class _Link:
         every stripe slice has landed, and the doorbell is sent then."""
         ch = self._ch
 
-        def _done() -> None:
+        def _done(status: int) -> None:
+            if status != _UCS_OK:
+                ch._fail_all_pending(
+                    RuntimeError(f"UCT put zcopy completion failed status={status}")
+                )
+                return
+            ch._send_ops.discard(op)
             ch._send_doorbell(tag, size, targeted)
             op._finish(size=size)
 
