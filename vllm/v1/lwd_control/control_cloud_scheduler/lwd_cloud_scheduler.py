@@ -466,6 +466,12 @@ class LwdCloudScheduler(LwdBaseScheduler):
         edge_id, _ = parse_edge_id(request_id)
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
+        if lwd_config.topology.dynamic_membership:
+            return LwdConnectionId(
+                edge_id,
+                lwd_config.instance.name,
+                self.vllm_config.parallel_config.data_parallel_index,
+            )
         return LwdConnectionId(
             edge_id,
             lwd_config.instance_id,
