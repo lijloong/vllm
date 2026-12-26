@@ -117,6 +117,9 @@ from vllm.v1.lwd_control.lwd_comm.lwd_seqno_recovery import (
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_source_addr import lwd_ctrl_dp_source
 from vllm.v1.lwd_control.lwd_comm.lwd_zmq_path import make_lwd_zmq_path
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_connection_pool import (
+    LwdOnDemandConnectionPool,
+)
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_discovery import (
     LwdEdgeDiscoveryService,
 )
@@ -126,6 +129,7 @@ from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_driver import (
 )
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_edge_runtime import (
     LwdEdgeParamsReady,
+    lwd_create_edge_on_demand_pool,
     lwd_start_edge_discovery,
 )
 from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import LwdConnectionKey
@@ -256,6 +260,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         self._lwd_dynamic_service: (
             LwdEdgeDiscoveryService | LwdStaticEdgeSharePlanRuntime | None
         ) = None
+        self._lwd_on_demand_pool: LwdOnDemandConnectionPool | None = None
         self._lwd_prefix_enabled = bool(
             self.vllm_config.cache_config.enable_prefix_caching
         )
@@ -279,13 +284,21 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             "gateway" if gateway.enabled else "direct",
             gateway.url if gateway.enabled else "-",
         )
+        if self.lwd_config.topology.on_demand_membership:
+            self._lwd_dynamic_connector, self._lwd_on_demand_pool = (
+                lwd_create_edge_on_demand_pool(self)
+            )
         manager_cls = (
             LwdGatewayActivationManager if gateway.enabled else LwdEdgeProbeManager
+        )
+        manager_options = (
+            {"connection_pool": self._lwd_on_demand_pool} if gateway.enabled else {}
         )
         self._lwd_probe_manager = manager_cls(
             self.vllm_config,
             lambda: self.input_queue.put_nowait((EngineCoreRequestType.WAKEUP, None)),
             processor_fingerprint=self._lwd_processor_fingerprint,
+            **manager_options,
         )
         self._lwd_probe_chains: dict[str, list[bytes]] = {}
         self._lwd_rejection_reasons: dict[str, tuple[int, str, str]] = {}
@@ -448,7 +461,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_static_edge_share_plan(self)
             )
-        elif self.lwd_config.topology.dynamic_membership:
+        elif (
+            self.lwd_config.topology.dynamic_membership
+            and not self.lwd_config.topology.on_demand_membership
+        ):
             self._lwd_dynamic_connector, self._lwd_dynamic_service = (
                 lwd_start_edge_discovery(self)
             )
@@ -611,7 +627,10 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         derived from this DP's routable address and coordination port —
         the same host the control-plane DEALER dials."""
         cloud_dp = connection.cloud
-        if cloud_dp.coord_url is None and cloud_dp.coord_port is None:
+        if cloud_dp.coord_url is None and self.lwd_config.topology.on_demand_membership:
+            self._lwd_probe_manager.register_connection(connection.connection_id, "")
+            return
+        if cloud_dp.coord_url is None:
             # An edge_share-scale cloud runs without a coordination block:
             # no probe targeting for it, by design.
             lwd_logger.error(
@@ -620,7 +639,7 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                 connection.connection_id,
             )
             return
-        url = cloud_dp.coord_url or f"http://{cloud_dp.addr}:{cloud_dp.coord_port}"
+        url = cloud_dp.coord_url
         # First registration wins: a later replay of the same increment
         # confirms the rotation membership without rewriting the URL.
         self._lwd_probe_manager.register_connection(connection.connection_id, url)
@@ -1827,6 +1846,11 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         preferred = completion.connection_id
         if preferred is None or preferred in self._lwd_clouds:
             return preferred
+        if self.lwd_config.topology.on_demand_membership:
+            raise RuntimeError(
+                f"[LWD] selected {preferred} not adopted; "
+                "on-demand routing cannot fall back"
+            )
         sibling = next(
             (
                 connection_id
@@ -1898,7 +1922,9 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
                     completion.connection_id,
                     completion.activation_error,
                 )
-                self._lwd_abort_internally(completion.request)
+                self._lwd_reject_after_enqueue(
+                    completion.request, str(completion.activation_error)
+                )
                 continue
             self._lwd_add_request_after_probe(completion.request, completion)
 
@@ -2080,8 +2106,13 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         )
 
     def _lwd_gate_reason(self, request: Request) -> str | None:
-        """Admission gate: None admits, a reason rejects. The request's
-        source edge comes from the SCHEDULER's routing identity
+        """Admission gate: None admits, a reason rejects.
+
+        On-demand activation owns Cloud/DP selection and stale-incarnation
+        recovery, so cached route health must not block its ``ensure_link``.
+        Other modes reject before probing an unaddressable connection.
+
+        The request's source edge comes from the SCHEDULER's routing identity
         (``_lwd_edge_id_of``: static edge_share -> the attach client_index,
         standalone or dynamic edge -> the engine's instance identity) — the
         same source the
@@ -2100,6 +2131,8 @@ class LwdEdgeEngineCore(LwdBaseEngineCore):
         loading) is rejected the same way — fail fast and retryably.
         Letting it through would route it to an unaddressable
         connection and kill the shared engine."""
+        if self.lwd_config.topology.on_demand_membership:
+            return None
         edge_id = self.scheduler._lwd_edge_id_of(request)
         # Snapshot before iterating: _lwd_clouds is written by the
         # control-plane IO thread (runtime adoption) while this runs on

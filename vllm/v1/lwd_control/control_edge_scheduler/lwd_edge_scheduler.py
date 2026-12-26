@@ -170,6 +170,7 @@ class LwdEdgeScheduler(LwdBaseScheduler):
             lwd_config.topology.deployment.scene == "edge_share"
             and not lwd_config.topology.dynamic_membership
         )
+        self._lwd_on_demand_membership = lwd_config.topology.on_demand_membership
         connections = tuple(
             sorted(c.connection_id for c in lwd_config.initial_connections)
         )
@@ -413,10 +414,10 @@ class LwdEdgeScheduler(LwdBaseScheduler):
         # round-robin must not keep sending requests to a dead cloud while
         # a sibling route is alive (partial silence: the gate admits, so
         # the dead cloud would otherwise eat every other request). Fail
-        # open when every candidate is silent: the gate already rejects
-        # the fully-silent case at admission, so this covers only the
-        # admit/route race, and the transfer containment owns whatever
-        # still slips through.
+        # open when every candidate is silent: the scan/static gate already
+        # rejects the fully-silent case at admission, so this covers only the
+        # admit/route race. On-demand activation rejects an unavailable
+        # preferred route below after its recovery attempt.
         healthy = {
             connection_id: account
             for connection_id, account in candidates.items()
@@ -435,6 +436,15 @@ class LwdEdgeScheduler(LwdBaseScheduler):
                     f"[LWD] no compatible cloud connection for edge_id={edge_id} "
                     f"(request {request_id})"
                 )
+        if (
+            preferred is not None
+            and preferred not in candidates
+            and getattr(self, "_lwd_on_demand_membership", False)
+        ):
+            raise RuntimeError(
+                f"[LWD] selected route {preferred} is unavailable for "
+                f"request {request_id}"
+            )
         if preferred is not None and preferred not in candidates:
             # The probe produced a preference the router cannot honor: the
             # connection is not a serviceable routing candidate (data-plane

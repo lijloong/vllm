@@ -198,7 +198,10 @@ def _cluster_payload(edges: int, clouds: int) -> dict[str, Any]:
                         "coord_port": 8100 + c,
                     }
                 ],
-                "coordination": {"enabled": True, "listen_host": "0.0.0.0"},
+                "coordination": {
+                    "enabled": True,
+                    "listen_host": f"16.32.10.1{c}",
+                },
             }
             for c in range(clouds)
         ],
@@ -287,7 +290,11 @@ def test_the_runtime_probe_url_comes_from_the_cloud_dp_block() -> None:
     engine._lwd_register_probe_cloud(
         SimpleNamespace(
             connection_id=LwdConnectionId(0, 2, 0),
-            cloud=SimpleNamespace(addr="16.32.10.12", coord_port=8102, coord_url=None),
+            cloud=SimpleNamespace(
+                addr="16.32.10.12",
+                coord_port=8102,
+                coord_url="http://172.20.0.10:8102",
+            ),
         )
     )
     # No coordination endpoint at all: nothing is registered.
@@ -299,7 +306,7 @@ def test_the_runtime_probe_url_comes_from_the_cloud_dp_block() -> None:
     )
     assert engine._lwd_probe_manager.registered == [
         (LwdConnectionId(0, 1, 0), "https://gateway.example.com:443"),
-        (LwdConnectionId(0, 2, 0), "http://16.32.10.12:8102"),
+        (LwdConnectionId(0, 2, 0), "http://172.20.0.10:8102"),
     ]
     # The registrations widen the health rotation to the adopted cloud DPs.
     assert engine._lwd_probe_manager.rotation() == ((1, 0), (2, 0))
