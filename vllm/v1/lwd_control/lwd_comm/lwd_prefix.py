@@ -19,9 +19,14 @@ import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import pybase64 as base64
+
+if TYPE_CHECKING:
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+        LwdCloudMembership,
+    )
 
 PROTOCOL_VERSION = "edge-cloud-prefix-v1"
 PROTOCOL_VERSION_MM = "edge-cloud-prefix-v2"
@@ -445,6 +450,7 @@ class LwdProbeResult:
     # Cloud-local DP placement. None means unknown until the direct listener
     # or gateway startup message identifies the serving DP.
     engine_index: int | None = None
+    cloud_membership: LwdCloudMembership | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id or not self.instance_id:
@@ -494,6 +500,8 @@ class LwdProbeResult:
         }
         if mm_abi is not None:
             message["mm_abi"] = mm_abi
+        if self.cloud_membership is not None:
+            message["cloud_membership"] = self.cloud_membership.to_dict()
         return message
 
     @classmethod
@@ -537,6 +545,14 @@ class LwdProbeResult:
         alignment_tokens = message.get("alignment_tokens", 0)
         if type(alignment_tokens) is not int or alignment_tokens < 0:
             raise ValueError("probe alignment_tokens must be a non-negative integer")
+        membership_raw = message.get("cloud_membership")
+        cloud_membership = None
+        if membership_raw is not None:
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+                LwdCloudMembership,
+            )
+
+            cloud_membership = LwdCloudMembership.from_dict(membership_raw)
         return cls(
             request_id=message["request_id"],
             instance_id=message["instance_id"],
@@ -546,6 +562,7 @@ class LwdProbeResult:
             alignment_tokens=alignment_tokens,
             cloud_id=cloud_id,
             engine_index=engine_index,
+            cloud_membership=cloud_membership,
         )
 
     @classmethod

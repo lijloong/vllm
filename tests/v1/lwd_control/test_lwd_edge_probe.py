@@ -31,6 +31,13 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_probe_runtime import (
     LwdProbeRuntime,
 )
 from vllm.v1.lwd_control.lwd_comm.lwd_prefix import LwdPrefixManifest, LwdProbeResult
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_connection_pool import (
+    LwdOnDemandConnectionPool,
+)
+from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+    LwdCloudMembership,
+    LwdConnectionKey,
+)
 
 
 def _connection(edge_id: int, cloud_id: int, dp_idx: int) -> SimpleNamespace:
@@ -186,6 +193,21 @@ def _multi_cloud_config(edge_id: int) -> SimpleNamespace:
     ]
     config.lwd_config.instance_id = edge_id
     return config
+
+
+def test_direct_manager_probes_listen_host_not_member_dp_addr() -> None:
+    config = _config(False)
+    for connection in config.lwd_config.connections:
+        connection.cloud.coord_url = f"http://172.20.0.10:{connection.cloud.coord_port}"
+
+    manager = LwdEdgeProbeManager(config, lambda: None)
+    try:
+        assert set(manager._targets.values()) == {
+            "http://172.20.0.10:8100",
+            "http://172.20.0.10:8101",
+        }
+    finally:
+        manager.close()
 
 
 def test_placement_staggers_cloud_and_dp_by_edge_id() -> None:
@@ -402,7 +424,113 @@ def _gateway_config() -> SimpleNamespace:
         url="https://gateway.example.com/custom/v1/chat/completions",
         connect_timeout=1.0,
     )
+    config.lwd_config.topology.dynamic_membership = False
     return config
+
+
+class _OnDemandLifecycle:
+    def __init__(self) -> None:
+        self.manager: LwdGatewayActivationManager | None = None
+        self.connected: list[LwdConnectionKey] = []
+
+    def connect(self, key: LwdConnectionKey, descriptor: object) -> object:
+        self.connected.append(key)
+        assert self.manager is not None
+        self.manager.register_connection(
+            LwdConnectionId(key.edge_name, key.cloud_name, key.dp_idx), ""
+        )
+        return descriptor
+
+    def release(self, view: object, *, drain_timeout_s: float) -> None:
+        pass
+
+
+class _OnDemandGatewayClient(_GatewayClient):
+    def __init__(self, *args: object, include_membership: bool = True) -> None:
+        super().__init__(*args)
+        self.include_membership = include_membership
+
+    async def activate_gateway(
+        self, _session: object, request_id: str, _prompt: list[int], **kwargs: object
+    ) -> LwdGatewayActivation:
+        membership = LwdCloudMembership(
+            cloud_dp_size=8,
+            coord_port=30103,
+            dp_addr="10.30.0.4",
+            ctrl_port=30003,
+            data_port=16669,
+            boot_id="cloud-boot",
+            config_revision="shared-config",
+            capability_digest="shared-capability",
+        )
+        result = LwdProbeResult(
+            request_id=request_id,
+            instance_id="cloud-a",
+            block_size=4,
+            hit_blocks=0,
+            hit_tokens=0,
+            cloud_id="cloud-a",
+            engine_index=3,
+            cloud_membership=membership if self.include_membership else None,
+        )
+        return LwdGatewayActivation(
+            result=result,
+            prefix_nonce=9,
+            drain_task=asyncio.create_task(asyncio.sleep(60)),
+        )
+
+
+def _on_demand_manager(
+    lifecycle: _OnDemandLifecycle,
+) -> tuple[LwdGatewayActivationManager, LwdOnDemandConnectionPool]:
+    config = _gateway_config()
+    config.lwd_config.connections = []
+    config.lwd_config.instance = SimpleNamespace(name="edge-a")
+    config.lwd_config.topology.dynamic_membership = True
+    pool = LwdOnDemandConnectionPool(
+        edge_name="edge-a", lifecycle=lifecycle, request_wait_timeout_s=0.1
+    )
+    manager = LwdGatewayActivationManager(config, lambda: None, connection_pool=pool)
+    lifecycle.manager = manager
+    return manager, pool
+
+
+def test_on_demand_gateway_builds_selected_dp_and_holds_pin_until_admission() -> None:
+    lifecycle = _OnDemandLifecycle()
+    manager, pool = _on_demand_manager(lifecycle)
+    client = _OnDemandGatewayClient(LwdConnectionId("edge-a", "cloud-a", 3), [], {})
+    manager._client = lambda _url, _block_size: client
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        completion = _drain(manager, activated=True)
+        assert completion.activation_error is None
+        assert completion.connection_id == LwdConnectionId("edge-a", "cloud-a", 3)
+        assert lifecycle.connected == [LwdConnectionKey("edge-a", "cloud-a", 3)]
+        assert pool._entries[lifecycle.connected[0]].pins == 1
+
+        manager.mark_admitted("req", completion.probe_nonce)
+        assert pool._entries[lifecycle.connected[0]].pins == 0
+    finally:
+        manager.close()
+
+
+def test_on_demand_gateway_rejects_missing_membership_before_build() -> None:
+    lifecycle = _OnDemandLifecycle()
+    manager, _ = _on_demand_manager(lifecycle)
+    client = _OnDemandGatewayClient(
+        LwdConnectionId("edge-a", "cloud-a", 3),
+        [],
+        {},
+        include_membership=False,
+    )
+    manager._client = lambda _url, _block_size: client
+    try:
+        assert manager.submit(_request()) is LwdProbeSubmission.SUBMITTED
+        completion = _drain(manager, activated=True)
+        assert "cloud_membership" in completion.activation_error
+        assert lifecycle.connected == []
+    finally:
+        manager.close()
 
 
 def test_gateway_binds_returned_dp_without_edge_preselection() -> None:

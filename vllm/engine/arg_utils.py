@@ -542,6 +542,7 @@ class EngineArgs:
     data_parallel_size_local: int | None = None
     data_parallel_address: str | None = None
     data_parallel_rpc_port: int | None = None
+    lwd_coord_ports: str | list[str] | None = None
     data_parallel_hybrid_lb: bool = False
     data_parallel_external_lb: bool = False
     data_parallel_multi_port_external_lb: bool = False
@@ -1243,6 +1244,12 @@ class EngineArgs:
             type=int,
             help="Fixed port for data parallel RPC communication. All nodes "
             "must use the same port.",
+        )
+        parallel_group.add_argument(
+            "--lwd-coord-ports",
+            action="append",
+            help="Comma-separated global DP coordination port overrides for "
+            "a non-scan LWD cloud, for example 0:30100,1:30108.",
         )
         parallel_group.add_argument(
             "--data-parallel-backend",
@@ -2219,6 +2226,15 @@ class EngineArgs:
             and "lwd_config" in self.additional_config
         ):
             lwd_config = resolve_lwd_config(self.additional_config)
+        coord_ports = None
+        if getattr(self, "lwd_coord_ports", None) is not None:
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_identity import (
+                parse_lwd_coord_ports,
+            )
+
+            coord_ports = parse_lwd_coord_ports(self.lwd_coord_ports)
+        if coord_ports is not None and lwd_config is None:
+            raise ValueError("[LWD] --lwd-coord-ports requires lwd_config")
         logging_config = self.create_logging_config()
         configure_logging_if_needed(logging_config)
 
@@ -2613,6 +2629,10 @@ class EngineArgs:
             numa_bind_nodes=self.numa_bind_nodes,
             numa_bind_cpus=self.numa_bind_cpus,
         )
+        if lwd_config is not None and lwd_config.topology.dynamic_membership:
+            start = parallel_config.data_parallel_rank
+            local_indices = tuple(range(start, start + data_parallel_size_local))
+            lwd_config = lwd_config.with_launch_options(coord_ports, local_indices)
 
         speculative_config = self.create_speculative_config(
             target_model_config=model_config,

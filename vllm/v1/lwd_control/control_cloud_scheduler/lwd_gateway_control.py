@@ -7,11 +7,16 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from dataclasses import replace as dataclass_replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, Request
+
+if TYPE_CHECKING:
+    from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_protocol import (
+        LwdCloudMembership,
+    )
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from vllm.lwd_logger import lwd_logger
@@ -161,9 +166,13 @@ def create_lwd_gateway_control_app(
     enforce_mm_abi_match: bool = True,
     probe_timeout: float = 20.0,
     named_identities: bool = False,
+    cloud_membership: LwdCloudMembership | None = None,
+    membership_ready: Callable[[], bool] | None = None,
 ) -> Any:
     """Build one fixed-DP app with the single Chat Completions route."""
     _validate_cloud_dp_identity(cloud_id, dp_idx, named_identities=named_identities)
+    if cloud_membership is not None and membership_ready is None:
+        raise ValueError("on-demand membership requires a local readiness callback")
     app = FastAPI()
     expected_mm_abi = (
         mm_abi_header_value(processor_fingerprint)
@@ -217,12 +226,29 @@ def create_lwd_gateway_control_app(
         execution_timeout = _parse_usage_execution_timeout(headers_lc)
         return manifest, body, display_request_id, mm_abi_header, execution_timeout
 
+    def membership_unavailable() -> JSONResponse | None:
+        if cloud_membership is None:
+            return None
+        assert membership_ready is not None
+        if membership_ready():
+            return None
+        return JSONResponse(
+            {"error": "NOT_READY", "detail": "cloud DP is still starting"},
+            status_code=503,
+        )
+
     @app.get("/health")
-    async def health() -> dict[str, str]:
+    async def health() -> Any:
+        unavailable = membership_unavailable()
+        if unavailable is not None:
+            return unavailable
         return {"status": "ok"}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Any:
+        unavailable = membership_unavailable()
+        if unavailable is not None:
+            return unavailable
         try:
             (
                 manifest,
@@ -267,6 +293,7 @@ def create_lwd_gateway_control_app(
             request_id=display_id,
             cloud_id=cloud_id,
             engine_index=dp_idx,
+            cloud_membership=cloud_membership,
         )
         protocol = PROTOCOL_VERSION_MM if mm_abi is not None else PROTOCOL_VERSION
         control_message = result.to_control_message(protocol, mm_abi)

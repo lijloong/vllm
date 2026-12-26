@@ -528,7 +528,7 @@ def lwd_init_host_channels() -> None:
     )
     listener_conns = endpoint_conns
     if dynamic and role == "cloud" and not listener_conns and tp_rank == 0:
-        local_dp = lwd_config.instance.dp[dp_rank]
+        local_dp = lwd_config.local_dp(dp_rank)
         cloud_name = lwd_config.instance.name
         assert cloud_name is not None
         listener_conns = [
