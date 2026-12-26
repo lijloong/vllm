@@ -86,10 +86,11 @@ def _lwd_validate_dp(lwd_config: LwdConfig, dp_rank: int, dp_size: int) -> None:
         if topology_dp_size < 1:
             raise ValueError("[LWD] instance must have at least one DP")
         return
-    if dp_size != topology_dp_size:
+    cloud_dp_size = lwd_config.cloud_dp_size or topology_dp_size
+    if dp_size != cloud_dp_size:
         raise ValueError(
-            f"[LWD] vLLM data parallel size {dp_size} != topology DP count "
-            f"{topology_dp_size} of cloud instance {lwd_config.instance_id}"
+            f"[LWD] vLLM data parallel size {dp_size} != cloud DP count "
+            f"{cloud_dp_size} of cloud instance {lwd_config.instance_id}"
         )
     if not 0 <= dp_rank < dp_size:
         raise ValueError(f"[LWD] dp_rank {dp_rank} not in [0, {dp_size})")
@@ -121,7 +122,7 @@ def _lwd_cloud_spec(
     runner_kind: LwdRunnerKind,
     generation: str,
 ) -> LwdCloudControlPlaneSpec:
-    local = lwd_config.instance.dp[dp_rank]
+    local = lwd_config.local_dp(dp_rank)
     assert local.ctrl_port is not None, "topology requires ctrl_port on clouds"
     bind_host = _LWD_IPV6_ANY if is_valid_ipv6_address(local.addr) else _LWD_IPV4_ANY
     return LwdCloudControlPlaneSpec(

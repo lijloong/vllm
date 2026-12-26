@@ -552,7 +552,7 @@ def lwd_init_host_channels() -> None:
         and not listener_conns
         and _my_instance_rank() == lwd_dp_endpoint_rank()
     ):
-        local_dp = lwd_config.instance.dp[dp_rank]
+        local_dp = lwd_config.local_dp(dp_rank)
         cloud_name = lwd_config.instance.name
         assert cloud_name is not None
         listener_conns = [

@@ -69,8 +69,9 @@ class LwdCloudHealthTracker:
         reader sees either the old or the new exclusion, never a torn one.
         Unlike probe cooldown, this exclusion is a *hard* availability
         signal, but it still fails open when it covers everything — the
-        admission gate owns the fully-silent steady state, and probing a
-        cloud that just resumed is how the verdict gets cleared.
+        scan/static admission gate owns the fully-silent steady state, and
+        probing a cloud that just resumed is how the verdict gets cleared.
+        On-demand activation instead uses this state only for diagnostics.
         """
         self._silent = frozenset(targets)
 
@@ -118,8 +119,9 @@ class LwdCloudHealthTracker:
         2. narrow to ``scope`` (visible connections of this edge);
         3. drop silent DPs, failing open when that empties the set.
 
-        The admission gate owns the fully-silent steady state; step 3's
-        fail-open only covers the admit/sweep race.
+        The scan/static admission gate owns the fully-silent steady state;
+        step 3's fail-open only covers the admit/sweep race. On-demand
+        activation uses the silent set for diagnostics, not admission.
         """
         now = time.monotonic() if now is None else now
         healthy = tuple(

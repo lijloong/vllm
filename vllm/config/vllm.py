@@ -1510,6 +1510,22 @@ class VllmConfig:
             and self.lwd_config is None
         ):
             self.lwd_config = resolve_lwd_config(self.additional_config)
+        if self.lwd_config is not None and (
+            self.lwd_config.topology.dynamic_membership
+            and (
+                self.lwd_config.topology.name is None
+                or self.lwd_config.topology.on_demand_membership
+            )
+        ):
+            from vllm.v1.lwd_control.lwd_dynamic_membership.lwd_identity import (
+                lwd_launch_metadata_from_parallel,
+                resolve_lwd_launch_identity,
+            )
+
+            metadata = lwd_launch_metadata_from_parallel(
+                self.lwd_config, self.parallel_config
+            )
+            self.lwd_config = resolve_lwd_launch_identity(self.lwd_config, metadata)
         if self.lwd_config is not None:
             log_lwd_config(lwd_logger, self.lwd_config)
             if self.lwd_config.role == "cloud":
