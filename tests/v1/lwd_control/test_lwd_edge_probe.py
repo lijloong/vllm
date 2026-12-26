@@ -4,7 +4,7 @@
 import asyncio
 import threading
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -17,6 +17,9 @@ from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_engine import (
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_probe import (
     LwdEdgeProbeManager,
     LwdProbeSubmission,
+)
+from vllm.v1.lwd_control.control_edge_scheduler.lwd_edge_scheduler import (
+    LwdEdgeScheduler,
 )
 from vllm.v1.lwd_control.control_edge_scheduler.lwd_gateway_activation import (
     LwdGatewayActivationManager,
@@ -53,7 +56,10 @@ def _config(prefix_enabled: bool) -> SimpleNamespace:
                 probe_timeout=1.0,
                 tenant_key_file=None,
             ),
-            topology=SimpleNamespace(deployment=SimpleNamespace(scene="lwd_cluster")),
+            topology=SimpleNamespace(
+                deployment=SimpleNamespace(scene="lwd_cluster"),
+                dynamic_membership=False,
+            ),
             instance_id=0,
         ),
         cache_config=SimpleNamespace(
@@ -312,10 +318,10 @@ def test_admit_marks_usage_drain_only_after_request_notify() -> None:
     calls = []
     connection = LwdConnectionId(0, 0, 0)
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(lwd_admit_request=Mock(return_value=connection))
+    engine = _admission_engine(
+        SimpleNamespace(lwd_admit_request=Mock(return_value=connection)), connection
+    )
     engine._lwd_notify_request = lambda _dp, _request: calls.append("notify")
-    engine._lwd_probe_manager = Mock()
     engine._lwd_probe_manager.mark_admitted.side_effect = lambda _rid, _nonce: (
         calls.append("mark")
     )
@@ -328,13 +334,15 @@ def test_admit_marks_usage_drain_only_after_request_notify() -> None:
 
 def test_admit_validation_failure_cancels_unadmitted_usage_drain() -> None:
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(
-        lwd_admit_request=Mock(side_effect=ValueError("invalid request")),
-        lwd_edge_cancel_admission=Mock(),
+    connection = LwdConnectionId(0, 0, 0)
+    engine = _admission_engine(
+        SimpleNamespace(
+            lwd_admit_request=Mock(side_effect=ValueError("invalid request")),
+            lwd_edge_cancel_admission=Mock(),
+        ),
+        connection,
     )
     engine._lwd_notify_request = Mock()
-    engine._lwd_probe_manager = Mock()
 
     with pytest.raises(ValueError, match="invalid request"):
         engine._lwd_admit_and_notify(request)
@@ -348,13 +356,14 @@ def test_admit_validation_failure_cancels_unadmitted_usage_drain() -> None:
 def test_admit_failure_cancels_unadmitted_usage_drain() -> None:
     connection = LwdConnectionId(0, 0, 0)
     request = SimpleNamespace(request_id="r", lwd_prefix_nonce=7)
-    engine = object.__new__(LwdEdgeEngineCore)
-    engine.scheduler = SimpleNamespace(
-        lwd_admit_request=Mock(return_value=connection),
-        lwd_edge_cancel_admission=Mock(),
+    engine = _admission_engine(
+        SimpleNamespace(
+            lwd_admit_request=Mock(return_value=connection),
+            lwd_edge_cancel_admission=Mock(),
+        ),
+        connection,
     )
     engine._lwd_notify_request = Mock(side_effect=RuntimeError("notify failed"))
-    engine._lwd_probe_manager = Mock()
 
     with pytest.raises(RuntimeError, match="notify failed"):
         engine._lwd_admit_and_notify(request, connection)
@@ -581,3 +590,21 @@ def test_media_items_cover_image_and_video() -> None:
 
     assert [item.modality for item in items] == ["image", "video"]
     assert [item.offset for item in items] == [0, 4]
+
+
+def _admission_engine(
+    scheduler: SimpleNamespace, connection: LwdConnectionId
+) -> LwdEdgeEngineCore:
+    engine = object.__new__(LwdEdgeEngineCore)
+    scheduler._lwd_edge_share = False
+    scheduler._lwd_instance_id = 0
+    scheduler._lwd_edge_id_of = MethodType(LwdEdgeScheduler._lwd_edge_id_of, scheduler)
+    engine.scheduler = scheduler
+    engine._lwd_mixed = None
+    engine._lwd_clouds = {connection: None}
+    engine._lwd_runtime_connections = set()
+    engine._lwd_serviceable_connections = set()
+    engine._lwd_heartbeat = SimpleNamespace(silent_routes=lambda: frozenset())
+    engine._lwd_coord_clients = {}
+    engine._lwd_probe_manager = Mock()
+    return engine

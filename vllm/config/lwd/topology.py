@@ -350,6 +350,14 @@ class LwdScramble:
 @dataclass(frozen=True, config=ConfigDict(extra="forbid"))
 class LwdFeatures:
     enable_early_recv: StrictBool = False
+    mixed_structured_output: StrictBool = False
+    mixed_max_artifact_bytes: Annotated[
+        int, Field(strict=True, gt=0, le=64 * 1024 * 1024)
+    ] = 32 * 1024 * 1024
+    mixed_asset_dir: LwdString | None = None
+    mixed_grammar_wait_timeout_s: Annotated[
+        float, Field(strict=True, gt=0, le=300, allow_inf_nan=False)
+    ] = 60.0
     scramble: LwdScramble = Field(default_factory=LwdScramble)
 
 

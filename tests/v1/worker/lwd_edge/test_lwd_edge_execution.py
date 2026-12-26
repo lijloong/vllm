@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from transformers import PreTrainedConfig
 from vllm.config import ModelConfig
 from vllm.distributed.lwd.lwd_data_plane import LwdDataPlane
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
-from vllm.distributed.lwd.lwd_types import LwdTransferRequest
+from vllm.distributed.lwd.lwd_types import ConnectionId, LwdTransferRequest
 from vllm.v1.core.sched.output import LwdUnembedBatch
 from vllm.v1.worker.lwd_edge.lwd_edge_execution import (
     LwdEdgeExecutionMixin,
@@ -27,6 +28,16 @@ def test_rank_replay_uses_stable_token_id_order_for_equal_logits() -> None:
 
     assert select_token_batch(logits, [0, 1]) == [0, 2]
     assert select_token_batch(logits, [1, 0]) == [1, 1]
+
+
+def test_rank_replay_leaves_negative_ordinal_as_placeholder() -> None:
+    logits = torch.tensor([[3.0, 2.0, 1.0, 0.0]]).repeat(3, 1)
+
+    assert select_token_batch(logits, [-1, 0, torch.iinfo(torch.int32).min]) == [
+        -1,
+        0,
+        -1,
+    ]
 
 
 class _ReceiveEvent:
@@ -73,8 +84,10 @@ class _EdgeRunner(LwdEdgeExecutionMixin):
         self.model_config = model_config
         self.worker = _EdgeWorker(_EdgeDataPlane(event))
         self.model = _EdgeModel(event)
-        self._lwd_up_send_inflight = {}
-        self._lwd_up_send_watermarks = {}
+        self._lwd_up_send_inflight: dict[
+            ConnectionId, deque[tuple[int, LwdTransferFuture]]
+        ] = {}
+        self._lwd_up_send_watermarks: dict[ConnectionId, int] = {}
         self._lwd_host_comm = True
 
     def get_model(self) -> torch.nn.Module:

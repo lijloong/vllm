@@ -90,6 +90,12 @@ def minimal_edge_share_payload() -> dict:
     }
 
 
+def test_mixed_grammar_timeout_covers_first_cold_compilation() -> None:
+    topology = LwdTopology.from_dict(minimal_edge_share_payload())
+
+    assert topology.feature_ctrl.mixed_grammar_wait_timeout_s == 60.0
+
+
 def test_single_pair_edge_share_is_the_degenerate_pipeline_form() -> None:
     topology = LwdTopology.from_dict(minimal_edge_share_payload())
     assert topology.deployment.scene == "edge_share"
