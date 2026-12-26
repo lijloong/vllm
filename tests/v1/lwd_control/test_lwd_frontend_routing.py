@@ -500,7 +500,13 @@ class _SchedBase:
     def _lwd_validate_request(self, request: NS) -> None:
         pass
 
-    def _lwd_route_request(self, request_id: str) -> tuple[str, int, int]:
+    def _lwd_route_request(
+        self,
+        request_id: str,
+        _edge_id: int | str,
+        _preferred: object = None,
+        _candidate_filter: object = None,
+    ) -> tuple[str, int, int]:
         self._lwd_route[request_id] = _CONNECTION
         return _CONNECTION
 
