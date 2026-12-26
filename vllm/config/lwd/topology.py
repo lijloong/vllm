@@ -5,7 +5,7 @@
 
 import json
 from collections.abc import Hashable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from hashlib import sha256
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -439,9 +439,9 @@ class LwdDP:
     data_port: LwdPort | None = None
     coord_port: LwdPort | None = None
     coord_url: LwdString | None = None
-    """Advertised HTTP coordination endpoint; derived from addr/coord_port
-    when omitted. Explicit URLs support DNS, NAT and gateways whose external
-    port differs from coord_port; multiple DPs may share a gateway URL."""
+    """Explicit advertised HTTP coordination endpoint for DNS, NAT and gateways
+    whose external port differs from coord_port. When omitted, direct probe and
+    activate resolve the cloud coordination listen_host instead of dp.addr."""
     peer_state_port: LwdPort | None = None
     """Base watchdog state port; required on edges for peer collection."""
     gloo_fixport_base: LwdPort | None = None
@@ -456,15 +456,25 @@ class LwdDP:
 
     @model_validator(mode="after")
     def normalize_coord_url(self) -> "LwdDP":
-        if self.coord_url is None:
-            if self.coord_port is not None:
-                host = f"[{self.addr}]" if ":" in self.addr else self.addr
-                object.__setattr__(
-                    self, "coord_url", f"http://{host}:{self.coord_port}"
-                )
-        else:
+        if self.coord_url is not None:
             _validate_coord_url(self.coord_url, self.coord_port)
         return self
+
+
+def lwd_coordination_url(dp: LwdDP, coordination: LwdCoordination | None) -> str | None:
+    if dp.coord_url is not None:
+        return dp.coord_url
+    if dp.coord_port is None:
+        return None
+    listen_host = coordination.listen_host if coordination is not None else "0.0.0.0"
+    address = ip_address(listen_host)
+    if address.is_unspecified or address.is_multicast:
+        raise ValueError(
+            "[LWD] direct coordination requires a concrete listen_host "
+            "or an explicit coord_url"
+        )
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return f"http://{host}:{dp.coord_port}"
 
 
 def parse_endpoint(value: str, flag: str) -> tuple[str, int]:
@@ -530,8 +540,8 @@ class LwdInstance:
     @classmethod
     def order_dps(cls, dps: tuple[LwdDP, ...]) -> tuple[LwdDP, ...]:
         dps = tuple(sorted(dps, key=lambda dp: dp.dp_idx))
-        if [dp.dp_idx for dp in dps] != list(range(len(dps))):
-            raise ValueError("[LWD] dp_idx must be unique and contiguous from 0")
+        if len({dp.dp_idx for dp in dps}) != len(dps):
+            raise ValueError("[LWD] dp_idx must be unique")
         return dps
 
 
@@ -626,6 +636,9 @@ class LwdTopology:
     )
     digest: str = Field(default="", init=False)
     frontend_digest: str = Field(default="", init=False)
+    membership_mode: Literal["scan", "on_demand"] | None = Field(
+        default=None, init=False
+    )
 
     @classmethod
     def from_file(cls, path: str) -> "LwdTopology":
@@ -661,10 +674,31 @@ class LwdTopology:
                     for cloud in topology.clouds
                 ),
             )
+        topology._resolve_coordination_urls()
         topology.validate_layout()
-        canonical = asdict(topology)
+        topology._refresh_digests()
+        return topology
+
+    def _resolve_coordination_urls(self) -> None:
+        if self.gateway.enabled:
+            return
+        instances = [(cloud.dp, cloud.coordination) for cloud in self.clouds]
+        if self.dynamic_membership:
+            instances.append((self.dp or (), self.coordination))
+        for dps, coordination in instances:
+            if coordination is None or not coordination.enabled:
+                continue
+            for dp in dps:
+                if dp.coord_url is None and dp.coord_port is not None:
+                    object.__setattr__(
+                        dp, "coord_url", lwd_coordination_url(dp, coordination)
+                    )
+
+    def _refresh_digests(self) -> None:
+        canonical = asdict(self)
         canonical.pop("digest", None)
         canonical.pop("frontend_digest", None)
+        canonical.pop("membership_mode", None)
         # A default PCP size keeps the digest of a topology written before the
         # field existed, so an unchanged plan keeps its identity.
         for instance in (*canonical["edges"], *canonical["clouds"]):
@@ -675,7 +709,7 @@ class LwdTopology:
             key=lambda link: (link["edge"], link["cloud"]),
         )
         object.__setattr__(
-            topology, "digest", sha256(_canonical_json(canonical)).hexdigest()[:16]
+            self, "digest", sha256(_canonical_json(canonical)).hexdigest()[:16]
         )
         frontend = {
             key: value
@@ -688,11 +722,32 @@ class LwdTopology:
             if key not in ("edges_num", "clouds_num")
         }
         object.__setattr__(
-            topology,
+            self,
             "frontend_digest",
             sha256(_canonical_json(frontend)).hexdigest()[:16],
         )
-        return topology
+
+    def shared_config_digest(self, role: str) -> str:
+        if (
+            role != "cloud"
+            or not self.on_demand_membership
+            or self.coordination is None
+        ):
+            return self.digest
+        canonical = asdict(self)
+        for key in ("digest", "frontend_digest", "membership_mode"):
+            canonical.pop(key)
+        canonical["coordination"].pop("listen_host")
+        return sha256(_canonical_json(canonical)).hexdigest()[:16]
+
+    def with_resolved_local_instance(
+        self, name: str, dps: tuple[LwdDP, ...]
+    ) -> "LwdTopology":
+        resolved = replace(self, name=name, dp=dps)
+        object.__setattr__(resolved, "membership_mode", self.membership_mode)
+        resolved.validate_layout()
+        resolved._refresh_digests()
+        return resolved
 
     @property
     def is_host_comm(self) -> bool:
@@ -716,12 +771,16 @@ class LwdTopology:
     def dynamic_membership(self) -> bool:
         return self.deployment.dynamic_membership
 
+    @property
+    def on_demand_membership(self) -> bool:
+        return self.membership_mode == "on_demand"
+
     def local_instance(self, role: str) -> LwdInstance:
         if role not in ("edge", "cloud"):
             raise ValueError("[LWD] role must be 'edge' or 'cloud'")
         if not self.dynamic_membership:
             return self.instance(role, 0)
-        assert self.name is not None and self.dp is not None
+        assert self.dp is not None
         return LwdInstance(
             id=0, dp=self.dp, coordination=self.coordination, name=self.name
         )
@@ -805,6 +864,9 @@ class LwdTopology:
             raise ValueError("[LWD] local-only fields require dynamic_membership")
         assert self.instance_links is not None
         self._validate_instance_ids()
+        for instance in (*self.edges, *self.clouds):
+            if [dp.dp_idx for dp in instance.dp] != list(range(len(instance.dp))):
+                raise ValueError("[LWD] static dp_idx must be contiguous from 0")
         if (self.deployment.edges_num, self.deployment.clouds_num) != (
             len(self.edges),
             len(self.clouds),
@@ -871,55 +933,28 @@ class LwdTopology:
     def _validate_dynamic_layout(self) -> None:
         if self.deployment.edges_num or self.deployment.clouds_num:
             raise ValueError("[LWD] dynamic deployment instance counts must be omitted")
-        if self.name is None or self.dp is None:
-            raise ValueError("[LWD] dynamic deployment requires name and dp")
+        if self.dp is None:
+            if self.discovery is not None:
+                raise ValueError("[LWD] scan dynamic deployment requires dp")
+            return
         if len(self.dp) < 1:
             raise ValueError("[LWD] dp must contain at least 1 item")
-        if [dp.dp_idx for dp in self.dp] != list(range(len(self.dp))):
-            raise ValueError("[LWD] dp_idx must be contiguous from zero")
+        indices = [dp.dp_idx for dp in self.dp]
+        if len(set(indices)) != len(indices):
+            raise ValueError("[LWD] dp_idx must be unique")
+        if self.discovery is not None and indices != list(range(len(self.dp))):
+            raise ValueError("[LWD] scan dp_idx must be contiguous from zero")
         if (
             any(dp.ranks for dp in self.dp)
             or self.deployment.hccl_world_size is not None
         ):
             raise ValueError("[LWD] dynamic host deployment has no ranks")
-        cloud = any(
-            dp.ctrl_port is not None
-            or dp.data_port is not None
-            or dp.coord_port is not None
-            for dp in self.dp
-        )
-        if cloud and self.discovery is not None:
-            raise ValueError("[LWD] cloud must not configure discovery")
-        if cloud and (self.coordination is None or not self.coordination.enabled):
-            raise ValueError(
-                "[LWD] dynamic cloud requires enabled coordination for discovery"
-            )
-        if not cloud and self.discovery is None:
-            raise ValueError("[LWD] dynamic edge requires discovery")
-        if not cloud and (len(self.dp) != 1 or self.dp[0].dp_idx != 0):
-            raise ValueError("[LWD] dynamic edge must configure only local DP0")
-        if cloud and self.gateway.url is not None:
-            raise ValueError("[LWD] gateway.url is configured only on the edge")
-        if not cloud and self.gateway.enabled and self.gateway.url is None:
-            raise ValueError("[LWD] enabled gateway requires a URL")
-        if (
-            not cloud
-            and self.gateway.enabled
-            and (self.coordination is None or not self.coordination.enabled)
-        ):
-            raise ValueError("[LWD] dynamic gateway requires local coordination")
-        for dp in self.dp:
-            if cloud and None in (dp.ctrl_port, dp.data_port, dp.coord_port):
-                raise ValueError("[LWD] dynamic cloud DP needs ctrl/data/coord ports")
-            if not cloud and any(
-                port is not None for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
-            ):
-                raise ValueError("[LWD] dynamic edge DP must not listen")
-        if cloud:
+        if self.discovery is not None:
             listeners = [
                 (dp.addr, port)
                 for dp in self.dp
                 for port in (dp.ctrl_port, dp.data_port, dp.coord_port)
+                if port is not None
             ]
             if len(set(listeners)) != len(listeners):
                 raise ValueError("[LWD] dynamic cloud listener ports must be unique")
@@ -976,7 +1011,7 @@ class LwdTopology:
         for cloud in self.clouds:
             if cloud.coordination is not None and cloud.coordination.enabled:
                 for dp in cloud.dp:
-                    if dp.coord_port is None or dp.coord_url is None:
+                    if dp.coord_port is None:
                         raise ValueError(
                             "[LWD] enabled cloud coordination requires "
                             "coord_port on every DP"
@@ -989,11 +1024,7 @@ class LwdTopology:
                 for link in self.instance_links
                 if link.edge == edge.id
             )
-            if any(
-                dp.coord_port is None or dp.coord_url is None
-                for cloud in linked_clouds
-                for dp in cloud.dp
-            ):
+            if any(dp.coord_port is None for cloud in linked_clouds for dp in cloud.dp):
                 raise ValueError(
                     "[LWD] enabled edge coordination requires coord_port "
                     "on every linked cloud DP"

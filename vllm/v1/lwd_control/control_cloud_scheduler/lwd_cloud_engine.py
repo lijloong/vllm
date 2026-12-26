@@ -1426,7 +1426,7 @@ class LwdCloudEngineCoreMixin(LwdBaseEngineCore):
             self._lwd_handle_abort_notify(msg)
 
     def _lwd_dynamic_connection(self, edge_name: str) -> LwdDPConnection:
-        local = self.lwd_config.instance.dp[self._lwd_engine_index]
+        local = self.lwd_config.local_dp(self._lwd_engine_index)
         connection = LwdConnectionId(
             edge_name, self.lwd_config.instance.name, self._lwd_engine_index
         )

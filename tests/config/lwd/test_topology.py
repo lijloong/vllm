@@ -648,17 +648,18 @@ def test_explicit_links_keep_strict_validation(links: list, match: str) -> None:
         LwdTopology.from_dict(raw)
 
 
-def test_coord_url_is_derived_and_available_on_every_connection() -> None:
+def test_coord_url_is_resolved_from_listen_host_for_every_connection() -> None:
     raw = cloud_reuse()
     expected_digest = LwdTopology.from_dict(raw).digest
     for cloud in raw["clouds"]:
+        cloud["coordination"]["listen_host"] = "172.20.0.10"
         for dp in cloud["dp"]:
             del dp["coord_url"]
     topology = LwdTopology.from_dict(raw)
-    assert topology.digest == expected_digest
+    assert topology.digest != expected_digest
     for connection in topology.connections("edge", 0):
         cloud = connection.cloud
-        assert cloud.coord_url == f"http://{cloud.addr}:{cloud.coord_port}"
+        assert cloud.coord_url == f"http://172.20.0.10:{cloud.coord_port}"
         assert cloud.coord_port == 8100 + cloud.dp_idx
 
 
@@ -759,7 +760,7 @@ def test_coordination_source_ip_syntax() -> None:
         LwdTopology.from_dict(raw)
 
 
-def test_explicit_gateway_coord_url_and_ipv6_derivation() -> None:
+def test_explicit_gateway_coord_url_and_ipv6_listen_host_resolution() -> None:
     raw = topology_payload("s1_pair_1dp.yaml")
     dp = raw["clouds"][0]["dp"][0]
     dp["coord_url"] = "https://gateway.example.com:443"
@@ -771,8 +772,13 @@ def test_explicit_gateway_coord_url_and_ipv6_derivation() -> None:
     dp["ctrl_port"] = 5550
     dp["coord_port"] = 8100
     del dp["coord_url"]
+    raw["clouds"][0]["coordination"] = {
+        "enabled": True,
+        "listen_host": "2001:db8::2",
+    }
     topology = LwdTopology.from_dict(raw)
-    assert topology.clouds[0].dp[0].coord_url == "http://[2001:db8::1]:8100"
+    resolved_dp = topology.clouds[0].dp[0]
+    assert resolved_dp.coord_url == "http://[2001:db8::2]:8100"
 
 
 def test_gateway_coord_url_can_be_shared_by_all_dps() -> None:
